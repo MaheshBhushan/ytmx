@@ -213,6 +213,9 @@ fn gloss_rows(g: Option<&Gloss>, width: usize) -> Vec<(Sub, String)> {
     roman.chain(meaning).collect()
 }
 
+/// A song's glosses, or why translating it failed.
+type GlossResult = Result<Vec<Gloss>, String>;
+
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(10);
     let mut out = Vec::new();
@@ -336,7 +339,7 @@ struct App {
     /// `t`: show each lyric line's romanization and English meaning.
     translate: bool,
     /// (video id, glosses once translated) for the lyrics shown.
-    gloss: Option<(String, Option<Result<Vec<Gloss>, String>>)>,
+    gloss: Option<(String, Option<GlossResult>)>,
     input: Option<Input>,
     suggestions: Vec<Item>,
     scursor: Option<usize>,
