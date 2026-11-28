@@ -10,6 +10,7 @@ mod paths;
 mod resolve;
 mod sysvol;
 mod relay;
+mod translate;
 mod tui;
 mod update;
 
@@ -130,6 +131,9 @@ pub enum Cmd {
         /// Print `[mm:ss.cc]` timestamps (LRC) when the song has synced lyrics.
         #[arg(long)]
         timed: bool,
+        /// Under each line not in English, print its romanization and (English meaning).
+        #[arg(long, short)]
+        translate: bool,
     },
     /// "Related" tab for a track (default: current).
     Related { target: Option<String> },

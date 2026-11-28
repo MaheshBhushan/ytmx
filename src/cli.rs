@@ -765,32 +765,45 @@ pub async fn run(cmd: Cmd, json_out: bool) -> Result<()> {
             let out = exec::run(&api, &ep, Some(&it)).await?;
             settle(&api, out, Some(&it), &DoOpts { to: Some(to), yes: false, title: None }, json_out, 25).await?;
         }
-        Cmd::Lyrics { target, timed } => {
+        Cmd::Lyrics { target, timed, translate } => {
             let it = match target {
                 Some(t) => resolve_item(&api, &t).await?,
                 None => current_item().await?,
             };
             let v = it.video_id.clone().ok_or_else(|| anyhow!("{} is not a track", it.title))?;
-            match exec::lyrics(&api, &v).await? {
-                Some(l) if json_out => println!("{}", json!({ "title": it.title, "lyrics": l.text, "lines": l.lines, "source": l.source })),
-                Some(l) => {
-                    println!("{}\n", style().head(&it.title));
-                    if timed && !l.lines.is_empty() {
-                        for line in &l.lines {
-                            let cs = line.start_ms / 10;
-                            println!("[{:02}:{:02}.{:02}] {}", cs / 6000, cs / 100 % 60, cs % 100, line.text);
-                        }
-                    } else {
-                        if timed {
-                            eprintln!("(no synced lyrics for this song; plain text below)");
-                        }
-                        println!("{}", l.text);
-                    }
-                    if let Some(s) = l.source.filter(|_| !l.lines.is_empty()) {
-                        println!("\n{}", style().dim(&s));
-                    }
+            let Some(l) = exec::lyrics(&api, &v).await? else {
+                println!("No lyrics for {}", it.title);
+                return Ok(());
+            };
+            let rows = l.rows();
+            let gloss = if translate { Some(crate::translate::gloss(&api, &rows).await?) } else { None };
+            if json_out {
+                println!("{}", json!({ "title": it.title, "lyrics": l.text, "lines": l.lines, "source": l.source, "translation": gloss }));
+                return Ok(());
+            }
+            println!("{}\n", style().head(&it.title));
+            if timed && l.lines.is_empty() {
+                eprintln!("(no synced lyrics for this song; plain text below)");
+            }
+            let timed = timed && !l.lines.is_empty();
+            // Glosses sit under the lyric, past the "[mm:ss.cc] " stamp.
+            let pad = if timed { " ".repeat(11) } else { String::new() };
+            for (i, row) in rows.iter().enumerate() {
+                if timed {
+                    let cs = l.lines[i].start_ms / 10;
+                    print!("[{:02}:{:02}.{:02}] ", cs / 6000, cs / 100 % 60, cs % 100);
                 }
-                None => println!("No lyrics for {}", it.title),
+                println!("{row}");
+                let Some(g) = gloss.as_ref().and_then(|g| g.get(i)) else { continue };
+                if let Some(r) = &g.roman {
+                    println!("{pad}{r}");
+                }
+                if let Some(m) = &g.meaning {
+                    println!("{pad}{}", style().dim(&format!("({m})")));
+                }
+            }
+            if let Some(s) = l.source.filter(|_| !l.lines.is_empty()) {
+                println!("\n{}", style().dim(&s));
             }
         }
         Cmd::Related { target } => {

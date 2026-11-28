@@ -259,6 +259,11 @@ impl Lyrics {
         let i = self.lines.partition_point(|l| l.start_ms <= ms);
         i.checked_sub(1)
     }
+
+    /// The lines in order: the timed lines, or the plain text's.
+    pub fn rows(&self) -> Vec<&str> {
+        if self.lines.is_empty() { self.text.lines().collect() } else { self.lines.iter().map(|l| l.text.as_str()).collect() }
+    }
 }
 
 fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {

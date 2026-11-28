@@ -11,7 +11,7 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36
 
 #[derive(Clone)]
 pub struct Api {
-    http: reqwest::Client,
+    pub http: reqwest::Client,
     pub session: Option<Session>,
     client_version: String,
     visitor: Option<String>,

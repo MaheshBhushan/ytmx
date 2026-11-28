@@ -5,6 +5,7 @@
 use crate::api::Api;
 use crate::exec::{self, Outcome};
 use crate::ipc::{Client, Event, Repeat, Request, Response, State};
+use crate::translate::{self, Gloss};
 use crate::model::{self, Action, Cont, Item, Kind, Page, Section};
 use anyhow::Result;
 use crossterm::event::{Event as CEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -35,6 +36,7 @@ enum Msg {
     More { view: u64, section: Option<usize>, res: Result<Cont, String> },
     Suggest { seq: u64, items: Vec<Item> },
     Lyrics { vid: String, lyrics: exec::Lyrics },
+    Gloss { vid: String, res: Result<Vec<Gloss>, String> },
     /// One-off message for the status line (e.g. an update is available).
     Notice(String),
     Player(Event),
@@ -195,6 +197,22 @@ impl ratatui::widgets::Widget for CharLines {
     }
 }
 
+/// What a lyrics row shows: the line itself, its romanization or its meaning.
+#[derive(PartialEq, Clone, Copy)]
+enum Sub {
+    Line,
+    Roman,
+    Meaning,
+}
+
+/// A lyric line's romanization and "(meaning)", wrapped to `width`.
+fn gloss_rows(g: Option<&Gloss>, width: usize) -> Vec<(Sub, String)> {
+    let Some(g) = g else { return Vec::new() };
+    let roman = g.roman.iter().flat_map(|r| wrap(r, width)).map(|p| (Sub::Roman, p));
+    let meaning = g.meaning.iter().flat_map(|m| wrap(&format!("({m})"), width)).map(|p| (Sub::Meaning, p));
+    roman.chain(meaning).collect()
+}
+
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(10);
     let mut out = Vec::new();
@@ -310,6 +328,15 @@ struct App {
     lyrics_scroll: Option<usize>,
     /// Screen row → timed line index, from the last draw (click to seek).
     lyric_rows: Vec<(u16, usize)>,
+    /// Wipe the screen before the next draw. Terminals may lay out Indic
+    /// clusters wider/narrower than unicode-width says, so the physical screen
+    /// drifts from ratatui's buffer and its cell diff leaves old glyphs behind;
+    /// a full repaint when the lyrics change drops the previous song's text.
+    repaint: bool,
+    /// `t`: show each lyric line's romanization and English meaning.
+    translate: bool,
+    /// (video id, glosses once translated) for the lyrics shown.
+    gloss: Option<(String, Option<Result<Vec<Gloss>, String>>)>,
     input: Option<Input>,
     suggestions: Vec<Item>,
     scursor: Option<usize>,
@@ -751,11 +778,51 @@ impl App {
         }
         self.lyrics = Some((v.clone(), None));
         self.lyrics_scroll = None;
+        self.repaint = true;
         let (api, tx) = (self.api.clone(), self.tx.clone());
         tokio::spawn(async move {
             let lyrics = exec::lyrics(&api, &v).await.ok().flatten().unwrap_or_else(|| exec::Lyrics { text: "No lyrics for this track.".into(), ..Default::default() });
             let _ = tx.send(Msg::Lyrics { vid: v, lyrics });
         });
+    }
+
+    /// Translate the loaded lyrics: when translation is on, and ahead of time
+    /// for lyrics in a non-Latin script so `t` shows them at once.
+    fn fetch_gloss(&mut self) {
+        let Some((vid, Some(ly))) = &self.lyrics else { return };
+        if self.gloss.as_ref().is_some_and(|(v, g)| v == vid && !matches!(g, Some(Err(_)))) {
+            return;
+        }
+        if !self.translate && !translate::non_latin(&ly.text) {
+            return;
+        }
+        let rows: Vec<String> = ly.rows().into_iter().map(String::from).collect();
+        let vid = vid.clone();
+        self.gloss = Some((vid.clone(), None));
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let res = translate::gloss(&api, &rows).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Gloss { vid, res });
+        });
+    }
+
+    /// Glosses for the lyrics shown, when translation is on and they have arrived.
+    fn glosses(&self) -> Option<&[Gloss]> {
+        let (lv, _) = self.lyrics.as_ref().filter(|_| self.translate)?;
+        match self.gloss.as_ref()? {
+            (v, Some(Ok(g))) if v == lv => Some(g),
+            _ => None,
+        }
+    }
+
+    fn gloss_label(&self) -> &'static str {
+        let Some((lv, Some(_))) = self.lyrics.as_ref().filter(|_| self.translate) else { return "" };
+        match self.gloss.as_ref().filter(|(v, _)| v == lv).map(|(_, g)| g) {
+            Some(Some(Ok(g))) if g.iter().all(Gloss::is_empty) => " · already English",
+            Some(Some(Ok(_))) => " · translated",
+            Some(Some(Err(_))) => " · translation failed (t t retries)",
+            _ => " · translating…",
+        }
     }
 
     // ----- input -----
@@ -803,7 +870,17 @@ impl App {
             KeyCode::Tab => self.focus = if self.focus == Focus::Main { Focus::Side } else { Focus::Main },
             KeyCode::Char('v') => {
                 self.side = if self.side == Side::Queue { Side::Lyrics } else { Side::Queue };
+                self.repaint = true;
                 self.fetch_lyrics();
+            }
+            KeyCode::Char('t') => {
+                self.translate = !self.translate;
+                if self.translate && self.side != Side::Lyrics {
+                    self.side = Side::Lyrics;
+                    self.fetch_lyrics();
+                }
+                self.repaint = true;
+                self.fetch_gloss();
             }
             KeyCode::Char(' ') => self.send(Request::Toggle),
             KeyCode::Char('n') => self.send(Request::Next),
@@ -1156,6 +1233,14 @@ impl App {
             Msg::Lyrics { vid, lyrics } => {
                 if self.lyrics.as_ref().is_some_and(|(v, _)| *v == vid) {
                     self.lyrics = Some((vid, Some(lyrics)));
+                    self.repaint |= self.side == Side::Lyrics;
+                    self.fetch_gloss();
+                }
+            }
+            Msg::Gloss { vid, res } => {
+                if self.gloss.as_ref().is_some_and(|(v, _)| *v == vid) {
+                    self.gloss = Some((vid, Some(res)));
+                    self.repaint |= self.translate && self.side == Side::Lyrics;
                 }
             }
             Msg::Player(Event::State(s)) => {
@@ -1306,17 +1391,26 @@ impl App {
         let focused = self.focus == Focus::Side;
         let title = match self.side {
             Side::Queue => format!(" Queue {}/{} ", self.state.index.map(|i| i + 1).unwrap_or(0), self.queue.len()),
-            Side::Lyrics => match self.lyrics.as_ref().and_then(|(_, l)| l.as_ref()) {
-                Some(l) if !l.lines.is_empty() => format!(" Lyrics · synced{} ", if self.lyrics_scroll.is_some() { " · f to follow" } else { "" }),
-                _ => " Lyrics ".to_string(),
-            },
+            Side::Lyrics => {
+                let synced = self.lyrics.as_ref().and_then(|(_, l)| l.as_ref()).is_some_and(|l| !l.lines.is_empty());
+                let mut t = String::from(" Lyrics");
+                if synced {
+                    t.push_str(" · synced");
+                }
+                t.push_str(self.gloss_label());
+                if synced && self.lyrics_scroll.is_some() {
+                    t.push_str(" · f to follow");
+                }
+                t.push(' ');
+                t
+            }
         };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(if focused { ACCENT } else { Color::DarkGray }))
             .title(Span::styled(title, Style::default().add_modifier(Modifier::BOLD)))
-            .title_bottom(Span::styled(" v queue/lyrics ", Style::default().fg(DIM)));
+            .title_bottom(Span::styled(" v queue/lyrics · t translate ", Style::default().fg(DIM)));
         let inner = block.inner(r);
         f.render_widget(block, r);
         let h = inner.height as usize;
@@ -1365,54 +1459,83 @@ impl App {
                 self.lyric_rows.clear();
                 let loaded = self.lyrics.as_ref().and_then(|(_, l)| l.as_ref());
                 let Some(ly) = loaded.filter(|l| !l.lines.is_empty()) else {
-                    let text = match &self.lyrics {
-                        Some((_, Some(l))) => l.text.clone(),
-                        Some((_, None)) => "Loading lyrics…".into(),
-                        None => "Play something to see its lyrics.".into(),
+                    let width = w.saturating_sub(1);
+                    let lines: Vec<Vec<(String, Style)>> = match (loaded, self.glosses()) {
+                        (Some(l), Some(g)) => {
+                            let mut out = Vec::new();
+                            for (i, line) in l.text.lines().enumerate() {
+                                if line.trim().is_empty() {
+                                    out.push(Vec::new());
+                                    continue;
+                                }
+                                out.extend(wrap(line, width).into_iter().map(|p| vec![(p, Style::default())]));
+                                for (sub, p) in gloss_rows(g.get(i), width) {
+                                    let st = Style::default().fg(DIM);
+                                    out.push(vec![(p, if sub == Sub::Meaning { st.add_modifier(Modifier::ITALIC) } else { st })]);
+                                }
+                            }
+                            out
+                        }
+                        _ => {
+                            let text = match &self.lyrics {
+                                Some((_, Some(l))) => l.text.clone(),
+                                Some((_, None)) => "Loading lyrics…".into(),
+                                None => "Play something to see its lyrics.".into(),
+                            };
+                            wrap(&text, width).into_iter().map(|l| vec![(l, Style::default())]).collect()
+                        }
                     };
-                    let lines = wrap(&text, w.saturating_sub(1));
                     let max = lines.len().saturating_sub(h);
                     // Plain lyrics have no timing: follow playback proportionally.
                     let scroll = self.lyrics_scroll.unwrap_or_else(|| if self.state.duration > 0.0 { ((self.position() / self.state.duration) * max as f64) as usize } else { 0 }).min(max);
-                    let out = lines.into_iter().skip(scroll).take(h).map(|l| vec![(l, Style::default())]).collect();
-                    f.render_widget(CharLines(out), inner);
+                    f.render_widget(CharLines(lines.into_iter().skip(scroll).take(h).collect()), inner);
                     return;
                 };
                 // Synced: wrap each line, remembering which lyric each row belongs to.
                 let ms = (self.position() * 1000.0) as u64;
                 let cur = ly.current(ms);
-                let mut rows: Vec<(usize, String)> = Vec::new();
+                let mut rows: Vec<(usize, Sub, String)> = Vec::new();
                 let mut first_row = Vec::with_capacity(ly.lines.len());
+                let gloss = self.glosses();
                 for (i, l) in ly.lines.iter().enumerate() {
                     first_row.push(rows.len());
                     let text = if l.text.trim().is_empty() { "♪" } else { l.text.as_str() };
                     for part in wrap(text, w.saturating_sub(3)) {
-                        rows.push((i, part));
+                        rows.push((i, Sub::Line, part));
                     }
-                    rows.push((usize::MAX, String::new()));
+                    for (sub, part) in gloss_rows(gloss.and_then(|g| g.get(i)), w.saturating_sub(3)) {
+                        rows.push((i, sub, part));
+                    }
+                    rows.push((usize::MAX, Sub::Line, String::new()));
                 }
                 if let Some(src) = &ly.source {
-                    rows.push((usize::MAX, String::new()));
-                    rows.push((usize::MAX - 1, src.clone()));
+                    rows.push((usize::MAX, Sub::Line, String::new()));
+                    rows.push((usize::MAX - 1, Sub::Line, src.clone()));
                 }
                 let max = rows.len().saturating_sub(h);
                 // Keep the sung line a third of the way down, like the app.
                 let follow = cur.map(|c| first_row[c].saturating_sub(h / 3)).unwrap_or(0);
                 let scroll = self.lyrics_scroll.unwrap_or(follow).min(max);
                 let mut out: Vec<Vec<(String, Style)>> = Vec::with_capacity(h);
-                for (n, (i, text)) in rows.iter().enumerate().skip(scroll).take(h) {
+                for (n, (i, sub, text)) in rows.iter().enumerate().skip(scroll).take(h) {
                     let y = inner.y + (n - scroll) as u16;
                     out.push(match *i {
                         usize::MAX => vec![],
                         i if i == usize::MAX - 1 => vec![(format!(" {text}"), Style::default().fg(DIM).add_modifier(Modifier::ITALIC))],
                         i => {
                             self.lyric_rows.push((y, i));
-                            if Some(i) == cur {
-                                vec![("▍".into(), Style::default().fg(ACCENT)), (format!(" {text}"), Style::default().fg(Color::White).add_modifier(Modifier::BOLD))]
-                            } else if cur.is_some_and(|c| i < c) {
-                                vec![(format!("  {text}"), Style::default().fg(Color::DarkGray))]
+                            let now = Some(i) == cur;
+                            let mut st = Style::default().fg(if now { Color::White } else if cur.is_some_and(|c| i < c) { Color::DarkGray } else { DIM });
+                            match *sub {
+                                Sub::Line if now => st = st.add_modifier(Modifier::BOLD),
+                                Sub::Meaning if now => st = st.fg(Color::Rgb(200, 200, 210)).add_modifier(Modifier::ITALIC),
+                                Sub::Meaning => st = st.add_modifier(Modifier::ITALIC),
+                                _ => {}
+                            }
+                            if now {
+                                vec![("▍".into(), Style::default().fg(ACCENT)), (format!(" {text}"), st)]
                             } else {
-                                vec![(format!("  {text}"), Style::default().fg(DIM))]
+                                vec![(format!("  {text}"), st)]
                             }
                         }
                     });
@@ -1619,6 +1742,7 @@ const HELP: &[(&str, &str)] = &[
     ("o", "autoplay on/off"),
     ("v", "side pane: queue / lyrics (synced lyrics highlight the sung line)"),
     ("click a lyric", "jump to that line; j/k scroll, f follows again"),
+    ("t", "translate lyrics: romanization and (English meaning) under each line"),
     ("Tab", "focus the side pane (queue: Enter jump, d remove, J/K move, C clear)"),
     ("q", "quit (music keeps playing)"),
     ("Q", "quit and stop the music"),
@@ -1701,6 +1825,9 @@ pub async fn run() -> Result<()> {
         lyrics: None,
         lyrics_scroll: None,
         lyric_rows: Vec::new(),
+        repaint: false,
+        translate: false,
+        gloss: None,
         input: None,
         suggestions: Vec::new(),
         scursor: None,
@@ -1738,6 +1865,15 @@ pub async fn run() -> Result<()> {
     let mut last_second = -1i64;
     let res: Result<()> = loop {
         if dirty {
+            if app.repaint {
+                app.repaint = false;
+                // Terminal::clear asks the terminal for the cursor position, and
+                // the event stream swallows the reply (crossterm times out and the
+                // TUI exits). A same-size resize clears and redraws everything too.
+                if let Err(e) = term.size().and_then(|s| term.resize(s.into())) {
+                    break Err(e.into());
+                }
+            }
             if let Err(e) = term.draw(|f| app.draw(f)) {
                 break Err(e.into());
             }
