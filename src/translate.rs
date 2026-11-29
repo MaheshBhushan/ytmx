@@ -36,6 +36,69 @@ fn same(a: &str, b: &str) -> bool {
     key(a) == key(b)
 }
 
+/// Lowercased words, split at anything not a letter or digit.
+fn words(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
+}
+
+/// Consonants of a lowercase word with one spelling per sound, so respellings
+/// compare equal: "thangkaa"/"tanga", "shappu"/"shape", "sādhu"/"sadhu".
+fn skeleton(word: &str) -> String {
+    let chars: Vec<char> = word
+        .chars()
+        .map(|c| match c {
+            'ā' | 'á' | 'à' | 'â' | 'ä' | 'ã' => 'a',
+            'ē' | 'é' | 'è' | 'ê' | 'ë' => 'e',
+            'ī' | 'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ō' | 'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+            'ū' | 'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ṛ' | 'ṝ' => 'r',
+            'ṭ' => 't',
+            'ḍ' => 'd',
+            'ṇ' | 'ñ' => 'n',
+            'ś' | 'ṣ' => 's',
+            'ḷ' => 'l',
+            'ṃ' | 'ṁ' => 'm',
+            'ḥ' => 'h',
+            c => c,
+        })
+        .collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        let digraph = match (c, chars.get(i + 1)) {
+            ('p', Some('h')) => Some('f'),
+            ('s' | 'c', Some('h')) => Some('s'),
+            ('z', Some('h')) => Some('l'),
+            _ => None,
+        };
+        i += if digraph.is_some() { 2 } else { 1 };
+        let sound = match digraph.unwrap_or(c) {
+            'h' | 'a' | 'e' | 'i' | 'o' | 'u' | 'y' => continue,
+            'w' => 'v',
+            'b' => 'p',
+            'g' | 'c' | 'q' => 'k',
+            'd' => 't',
+            'z' | 'j' | 'x' => 's',
+            s => s,
+        };
+        if !out.ends_with(sound) {
+            out.push(sound);
+        }
+    }
+    out
+}
+
+/// Google respells words it cannot translate, so a "meaning" can be the
+/// pronunciation again ("Awa shape up pub pub ba" for "ava shappu up pub pub
+/// paa"). True when 80% of its distinct words sound like words of `said`.
+fn echoes(meaning: &str, said: &str) -> bool {
+    let heard: std::collections::HashSet<String> = words(said).map(|w| skeleton(&w)).collect();
+    let meant: std::collections::HashSet<String> = words(meaning).collect();
+    let hits = meant.iter().filter(|w| heard.contains(&skeleton(w))).count();
+    !meant.is_empty() && hits * 5 >= meant.len() * 4
+}
+
 /// One gloss per line, in order.
 pub async fn gloss(api: &Api, lines: &[impl AsRef<str>]) -> Result<Vec<Gloss>> {
     let lines: Vec<&str> = lines.iter().map(|l| l.as_ref().trim()).collect();
@@ -83,9 +146,42 @@ pub async fn gloss(api: &Api, lines: &[impl AsRef<str>]) -> Result<Vec<Gloss>> {
     let meanings_aligned = meanings.len() == lines.len();
     for (i, (g, line)) in out.iter_mut().zip(&lines).enumerate() {
         let r = roman.get(i).filter(|_| roman_aligned).map(|r| r.trim()).filter(|r| !r.is_empty() && !same(r, line));
-        let m = meanings.get(i).filter(|_| meanings_aligned).map(|m| m.trim()).filter(|m| !m.is_empty() && !same(m, line) && !r.is_some_and(|r| same(m, r)));
+        let m = meanings.get(i).filter(|_| meanings_aligned).map(|m| m.trim()).filter(|m| !m.is_empty() && !same(m, line) && !echoes(m, r.unwrap_or(line)));
         g.roman = r.map(String::from);
         g.meaning = m.map(String::from);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::echoes;
+
+    #[test]
+    fn respelled_pronunciations_are_echoes() {
+        for (meaning, said) in [
+            ("Awa shape up pub pub ba", "ava shappu up pub pub paa"),
+            ("Aarariraro-raro-raro, arariraro", "aaraariraaroa-raaroa-raaroa, aaraariraaroa"),
+            ("Hey Tanga Tanga Tanga", "hae thangaa thangaa thangkaa"),
+            ("Sadhu Batashi Jodh", "sādhu batāśī jōṛa"),
+            ("Darshan", "darshanaa"),
+            ("Sajna, Sajna, Sajna", "sajana, sajana, sajana"),
+        ] {
+            assert!(echoes(meaning, said), "{meaning:?} should echo {said:?}");
+        }
+    }
+
+    #[test]
+    fn translations_are_kept() {
+        for (meaning, said) in [
+            ("Gold is yours", "thangkamae unnaththaan"),
+            ("Flicker, ha-ha-ha, hahaha, ha", "minukki, ha-ha-ha, hahaha, ha"),
+            ("Black and White Eye", "plaak and whyit kannu"),
+            ("Rajati Rajan I am raw Ravana", "rajaathi raajan naan raw-vaana raavanaa"),
+            ("Lord Sri Purandara Vitthala's queen", "oḍeya śrī purandara viṭhṭhalana rāṇi"),
+            ("I became a rowdy romantic", "ravudipaiya romantic aanaen"),
+        ] {
+            assert!(!echoes(meaning, said), "{meaning:?} is a translation of {said:?}");
+        }
+    }
 }
