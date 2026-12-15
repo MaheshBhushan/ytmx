@@ -876,3 +876,450 @@ pub fn set_like(item: &mut Item, status: &str) {
     like_actions(&json!({ "likeStatus": status, "target": target }), &mut item.menu);
     item.like = Some(status.to_string());
 }
+
+#[cfg(test)]
+mod props {
+    use super::*;
+    use tear_pbt::prelude::*;
+
+    fn like_ep(status: &str) -> Value {
+        json!({"likeEndpoint": {"status": status, "target": {"videoId": "v"}}})
+    }
+
+    #[tear_pbt::test]
+    fn set_like_keeps_one_pair_of_rating_actions() {
+        let status = gens::constant_from(["LIKE", "DISLIKE", "INDIFFERENT"]);
+        property(gens::vec(status, 1..=6), |_cx, statuses| {
+            let remove = Action { label: "Remove from liked songs".into(), endpoint: like_ep("INDIFFERENT"), toggled: None };
+            let add = Action { label: "Add to liked songs".into(), endpoint: like_ep("LIKE"), toggled: Some(Box::new(remove)) };
+            let mut item = Item { video_id: Some("v".into()), menu: vec![add], ..Default::default() };
+            like_actions(&json!({"likeStatus": "INDIFFERENT", "target": {"videoId": "v"}}), &mut item.menu);
+            for st in &statuses {
+                set_like(&mut item, st);
+                let rating: Vec<&str> = item
+                    .menu
+                    .iter()
+                    .filter(|a| !a.label.contains("liked songs"))
+                    .filter_map(|a| a.endpoint.pointer("/likeEndpoint/status").and_then(Value::as_str))
+                    .collect();
+                prop_assert_eq!(rating.len(), 2, "after {st}: {:?}", item.menu.iter().map(|a| &a.label).collect::<Vec<_>>());
+                prop_assert!(!rating.contains(st), "after {st} an action still sets {st}");
+                let lib = item.menu.iter().find(|a| a.label.contains("liked songs")).expect("liked-songs action kept");
+                prop_assert_eq!(lib.label.starts_with("Remove"), *st == "LIKE", "after {st}: {}", lib.label);
+            }
+        })
+        .check();
+    }
+}
+
+#[cfg(test)]
+mod parse_props {
+    use super::*;
+    use tear_pbt::prelude::*;
+
+    // ---------- what every parser output must satisfy ----------
+
+    /// Stored endpoints are `clean`ed: one key, never tracking metadata.
+    fn bad_endpoint(ep: &Value) -> bool {
+        !ep.as_object().is_some_and(|m| m.len() == 1 && m.keys().all(|k| !META_KEYS.contains(&k.as_str())))
+    }
+
+    fn check_action(a: &Action, at: &str) -> Result<(), String> {
+        if a.label.is_empty() {
+            return Err(format!("{at}: action with an empty label: {}", a.endpoint));
+        }
+        if bad_endpoint(&a.endpoint) {
+            return Err(format!("{at}: action {:?} endpoint not cleaned: {}", a.label, a.endpoint));
+        }
+        a.toggled.as_deref().map_or(Ok(()), |t| check_action(t, &format!("{at} (toggled)")))
+    }
+
+    fn check_item(it: &Item) -> Result<(), String> {
+        for ep in [&it.primary, &it.play].into_iter().flatten() {
+            if bad_endpoint(ep) {
+                return Err(format!("item {:?}: endpoint not cleaned: {ep}", it.title));
+            }
+        }
+        it.menu.iter().try_for_each(|a| check_action(a, &format!("item {:?} menu", it.title)))
+    }
+
+    fn check_page(p: &Page) -> Result<(), String> {
+        p.actions.iter().try_for_each(|a| check_action(a, "page actions"))?;
+        // Header buttons are deduped by label. Sort options are copied from the
+        // server's menu as they come; real menus never repeat a title.
+        let mut seen = std::collections::HashSet::new();
+        if let Some(a) = p.actions.iter().filter(|a| !a.label.starts_with("Sort: ")).find(|a| !seen.insert(&a.label)) {
+            return Err(format!("page actions repeat {:?}", a.label));
+        }
+        for t in &p.tabs {
+            if !t.endpoint.is_null() {
+                check_action(t, "tab")?;
+            }
+        }
+        if let Some(s) = p.selected_tab.filter(|&s| s >= p.tabs.len()) {
+            return Err(format!("selected_tab {s} of {} tabs", p.tabs.len()));
+        }
+        check_sections(&p.sections)
+    }
+
+    fn check_sections(ss: &[Section]) -> Result<(), String> {
+        for s in ss {
+            if let Some(m) = s.more.as_ref().filter(|m| bad_endpoint(m)) {
+                return Err(format!("section {:?}: more not cleaned: {m}", s.title));
+            }
+            s.items.iter().try_for_each(check_item)?;
+        }
+        Ok(())
+    }
+
+    /// Every public parser on one response.
+    fn check_all(v: &Value) -> Result<(), String> {
+        check_page(&parse_page(v))?;
+        match parse_continuation(v) {
+            Cont::Sections(ss, _) => check_sections(&ss)?,
+            Cont::Items(items, _) => items.iter().try_for_each(check_item)?,
+        }
+        let w = parse_next(v);
+        w.items.iter().try_for_each(check_item)?;
+        for ep in [&w.lyrics, &w.related].into_iter().flatten() {
+            if bad_endpoint(ep) {
+                return Err(format!("watch-next tab endpoint not cleaned: {ep}"));
+            }
+        }
+        items_in(v).iter().try_for_each(check_item)?;
+        parse_suggestions(v).iter().try_for_each(check_item)?;
+        let _ = toast_of(v);
+        Ok(())
+    }
+
+    // ---------- InnerTube-shaped responses ----------
+
+    fn junk() -> Gen<Value> {
+        gens::constant_from([Value::Null, json!(""), json!("x"), json!(0), json!([]), json!({}), json!(true)])
+    }
+
+    /// Mostly the expected shape, sometimes a wrong type.
+    fn or_junk(g: Gen<Value>) -> Gen<Value> {
+        gens::frequency([(8, g), (1, junk())])
+    }
+
+    /// An object holding each field with probability 3/5; a field's
+    /// generator is drawn only when the field is kept, so recursion ends.
+    fn fields(fs: Vec<(&'static str, Gen<Value>)>) -> Gen<Value> {
+        let mut acc = gens::constant(serde_json::Map::new());
+        for (k, g) in fs {
+            let maybe = gens::frequency([(2, gens::constant(None)), (3, g.map(Some))]);
+            acc = gens::tuple((acc, maybe)).map(move |(mut m, v)| {
+                if let Some(v) = v {
+                    m.insert(k.to_string(), v);
+                }
+                m
+            });
+        }
+        acc.map(Value::Object)
+    }
+
+    fn one(key: Gen<&'static str>, body: Gen<Value>) -> Gen<Value> {
+        gens::tuple((key, body)).map(|(k, b)| json!({ k: b }))
+    }
+
+    fn list(g: Gen<Value>, max: usize) -> Gen<Value> {
+        or_junk(gens::vec(g, 0..=max).map(Value::Array))
+    }
+
+    fn text() -> Gen<Value> {
+        or_junk(gens::constant_from([json!("Song"), json!({"runs": [{"text": "A"}, {"text": " • "}, {"text": "B"}]}), json!({"simpleText": "Album"}), json!({"runs": []})]))
+    }
+
+    fn endpoint() -> Gen<Value> {
+        let page_type = |t: &str| json!({"browseEndpointContextMusicConfig": {"pageType": t}});
+        or_junk(gens::constant_from([
+            json!({"clickTrackingParams": "c", "watchEndpoint": {"videoId": "v1", "playlistId": "RDAMVMv1"}}),
+            json!({"watchEndpoint": {"videoId": "v2", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"}}}}),
+            json!({"watchPlaylistEndpoint": {"playlistId": "PL1"}}),
+            json!({"browseEndpoint": {"browseId": "VLPL1", "browseEndpointContextSupportedConfigs": page_type("MUSIC_PAGE_TYPE_PLAYLIST")}}),
+            json!({"browseEndpoint": {"browseId": "MPREb1", "browseEndpointContextSupportedConfigs": page_type("MUSIC_PAGE_TYPE_ALBUM")}}),
+            json!({"browseEndpoint": {"browseId": "MPLYt1", "browseEndpointContextSupportedConfigs": page_type("MUSIC_PAGE_TYPE_TRACK_LYRICS")}}),
+            json!({"browseEndpoint": {"browseId": "FEmusic_moods", "params": "p"}}),
+            json!({"searchEndpoint": {"query": "q"}}),
+            json!({"likeEndpoint": {"status": "LIKE", "target": {"videoId": "v1"}}}),
+            json!({"queueAddEndpoint": {"queueTarget": {"videoId": "v1"}, "queueInsertPosition": "INSERT_AT_END"}}),
+            json!({"offlineVideoEndpoint": {"videoId": "v1"}}),
+            json!({"clickTrackingParams": "only tracking"}),
+            json!({"commandMetadata": {}, "loggingContext": {}}),
+            json!({"subscribeEndpoint": {"channelIds": ["UC1"]}}),
+            json!({"addToToastAction": {"item": {"notificationTextRenderer": {"successResponseText": {"runs": [{"text": "Saved"}]}}}}}),
+        ]))
+    }
+
+    fn button() -> Gen<Value> {
+        let like = fields(vec![("likeStatus", gens::constant_from([json!("LIKE"), json!("DISLIKE"), json!("INDIFFERENT"), json!(7)])), ("target", or_junk(gens::constant(json!({"videoId": "v1"}))))]);
+        let plain = fields(vec![("text", text()), ("navigationEndpoint", endpoint()), ("serviceEndpoint", endpoint()), ("command", endpoint()), ("accessibilityData", gens::constant(json!({"accessibilityData": {"label": "More"}})))]);
+        let toggle = fields(vec![("isToggled", gens::bool().map(Value::Bool)), ("defaultText", text()), ("toggledText", text()), ("defaultServiceEndpoint", endpoint()), ("toggledServiceEndpoint", endpoint()), ("defaultTooltip", gens::constant(json!("Save"))), ("defaultNavigationEndpoint", endpoint())]);
+        let subscribe = fields(vec![
+            ("subscribed", gens::bool().map(Value::Bool)),
+            ("channelId", gens::constant(json!("UC1"))),
+            ("onSubscribeEndpoints", list(one(gens::constant("subscribeEndpoint"), gens::constant(json!({"channelIds": ["UC1"]}))), 1)),
+            ("onUnsubscribeEndpoints", list(one(gens::constant("unsubscribeEndpoint"), gens::constant(json!({"channelIds": ["UC1"]}))), 1)),
+        ]);
+        let play = fields(vec![("playNavigationEndpoint", endpoint())]);
+        gens::one_of([
+            one(gens::constant("likeButtonRenderer"), like),
+            one(gens::constant("buttonRenderer"), plain),
+            one(gens::constant("toggleButtonRenderer"), toggle),
+            one(gens::constant("subscribeButtonRenderer"), subscribe),
+            one(gens::constant("musicPlayButtonRenderer"), play),
+        ])
+    }
+
+    fn menu() -> Gen<Value> {
+        let nav = fields(vec![("text", text()), ("navigationEndpoint", endpoint())]);
+        let service = fields(vec![("text", text()), ("serviceEndpoint", endpoint())]);
+        let toggle = fields(vec![("isToggled", gens::bool().map(Value::Bool)), ("defaultText", text()), ("toggledText", text()), ("defaultServiceEndpoint", endpoint()), ("toggledServiceEndpoint", endpoint())]);
+        let item = gens::one_of([
+            one(gens::constant("menuNavigationItemRenderer"), nav),
+            one(gens::constant("menuServiceItemRenderer"), service),
+            one(gens::constant("toggleMenuServiceItemRenderer"), toggle),
+        ]);
+        one(gens::constant("menuRenderer"), fields(vec![("items", list(item, 4)), ("topLevelButtons", list(button(), 2))]))
+    }
+
+    fn item() -> Gen<Value> {
+        let flex = list(one(gens::constant("musicResponsiveListItemFlexColumnRenderer"), fields(vec![("text", gens::one_of([text(), gens::constant(json!({"runs": [{"text": "T", "navigationEndpoint": {"watchEndpoint": {"videoId": "v3"}}}]}))]))])), 3);
+        let overlay = one(gens::constant("musicItemThumbnailOverlayRenderer"), fields(vec![("content", one(gens::constant("musicPlayButtonRenderer"), fields(vec![("playNavigationEndpoint", endpoint())])))]));
+        let body = fields(vec![
+            ("title", text()),
+            ("subtitle", text()),
+            ("navigationEndpoint", endpoint()),
+            ("onTap", endpoint()),
+            ("clickCommand", endpoint()),
+            ("menu", menu()),
+            ("flexColumns", flex),
+            ("playlistItemData", or_junk(gens::constant(json!({"videoId": "v4", "playlistSetVideoId": "s4"})))),
+            ("videoId", gens::constant(json!("v5"))),
+            ("selected", gens::bool().map(Value::Bool)),
+            ("overlay", overlay),
+            ("buttonText", text()),
+            ("suggestion", text()),
+            ("badges", gens::constant(json!([{"musicInlineBadgeRenderer": {"icon": {"iconType": "MUSIC_EXPLICIT_BADGE"}}}]))),
+            ("thumbnail", gens::constant(json!({"thumbnails": [{"url": "a"}, {"url": "b"}]}))),
+            ("buttons", list(button(), 2)),
+        ]);
+        one(gens::constant_from(ITEM_KEYS), body)
+    }
+
+    fn continuations() -> Gen<Value> {
+        or_junk(gens::constant_from([
+            json!([{"nextContinuationData": {"continuation": "c1"}}]),
+            json!([{"nextRadioContinuationData": {"continuation": "c2"}}]),
+            json!({"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "c3"}}}}),
+        ]))
+    }
+
+    fn section() -> Gen<Value> {
+        gens::lazy(|| {
+            let header = one(
+                gens::constant_from(["musicCarouselShelfBasicHeaderRenderer", "musicShelfBasicHeaderRenderer"]),
+                fields(vec![("title", text()), ("strapline", text()), ("moreContentButton", fields(vec![("buttonRenderer", fields(vec![("navigationEndpoint", endpoint())]))]))]),
+            );
+            let content = gens::frequency([(4, item()), (1, section()), (1, gens::constant(json!({"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "c4"}}}})))]);
+            let body = fields(vec![
+                ("title", text()),
+                ("header", or_junk(header)),
+                ("contents", list(content, 3)),
+                ("items", list(item(), 2)),
+                ("continuations", continuations()),
+                ("text", text()),
+                ("subtext", gens::constant(json!({"messageSubtextRenderer": {"text": "sub"}}))),
+                ("description", text()),
+                ("footer", text()),
+                ("buttons", list(button(), 2)),
+                ("menu", menu()),
+                ("bottomEndpoint", endpoint()),
+            ]);
+            one(
+                gens::constant_from([
+                    "musicShelfRenderer",
+                    "musicCarouselShelfRenderer",
+                    "gridRenderer",
+                    "musicPlaylistShelfRenderer",
+                    "itemSectionRenderer",
+                    "messageRenderer",
+                    "musicDescriptionShelfRenderer",
+                    "musicCardShelfRenderer",
+                    "musicResponsiveHeaderRenderer",
+                    "musicEditablePlaylistDetailHeaderRenderer",
+                ]),
+                body,
+            )
+        })
+    }
+
+    fn header() -> Gen<Value> {
+        gens::lazy(|| {
+            let body = fields(vec![
+                ("title", text()),
+                ("subtitle", text()),
+                ("straplineTextOne", text()),
+                ("description", gens::one_of([text(), gens::constant(json!({"musicDescriptionShelfRenderer": {"description": "d"}}))])),
+                ("buttons", list(button(), 3)),
+                ("menu", menu()),
+                ("startRadioButton", button()),
+                ("header", header()),
+                ("editHeader", fields(vec![("buttons", list(button(), 2)), ("menu", menu())])),
+            ]);
+            one(gens::constant_from(["musicResponsiveHeaderRenderer", "musicImmersiveHeaderRenderer", "musicEditablePlaylistDetailHeaderRenderer", "musicDetailHeaderRenderer"]), body)
+        })
+    }
+
+    fn section_list() -> Gen<Value> {
+        let chip = one(gens::constant("chipCloudChipRenderer"), fields(vec![("text", text()), ("navigationEndpoint", endpoint()), ("isSelected", gens::bool().map(Value::Bool))]));
+        let sort = one(gens::constant("musicMultiSelectMenuItemRenderer"), fields(vec![("title", text()), ("selectedCommand", endpoint())]));
+        let sl_header = gens::one_of([
+            one(gens::constant("chipCloudRenderer"), fields(vec![("chips", list(chip, 3))])),
+            one(gens::constant("musicSideAlignedItemRenderer"), fields(vec![("endItems", list(sort, 2))])),
+        ]);
+        let content = gens::frequency([(4, section()), (1, header())]);
+        fields(vec![("header", sl_header), ("contents", list(content, 3)), ("continuations", continuations())])
+    }
+
+    fn tabs() -> Gen<Value> {
+        let tab = one(
+            gens::constant("tabRenderer"),
+            fields(vec![
+                ("title", text()),
+                ("endpoint", endpoint()),
+                ("selected", gens::bool().map(Value::Bool)),
+                ("content", fields(vec![("sectionListRenderer", section_list())])),
+                ("content", fields(vec![("musicQueueRenderer", fields(vec![("content", one(gens::constant("playlistPanelRenderer"), fields(vec![("contents", list(item(), 3)), ("playlistId", gens::constant(json!("RD1"))), ("continuations", continuations())])))]))])),
+            ]),
+        );
+        list(tab, 3)
+    }
+
+    fn response() -> Gen<Value> {
+        let tabbed = |k: &'static str| one(gens::constant(k), fields(vec![("tabs", tabs()), ("secondaryContents", fields(vec![("sectionListRenderer", section_list())]))]));
+        let contents = gens::one_of([
+            tabbed("singleColumnBrowseResultsRenderer"),
+            tabbed("tabbedSearchResultsRenderer"),
+            tabbed("twoColumnBrowseResultsRenderer"),
+            one(gens::constant("sectionListRenderer"), section_list()),
+            gens::vec(item(), 0..=3).map(Value::Array),
+            gens::constant(json!({})).flat_map(|_| tabs().map(|t| json!({"singleColumnMusicWatchNextResultsRenderer": {"tabbedRenderer": {"watchNextTabbedResultsRenderer": {"tabs": t}}}}))),
+        ]);
+        let cont_contents = gens::one_of([
+            one(gens::constant("sectionListContinuation"), section_list()),
+            one(gens::constant_from(["musicShelfContinuation", "gridContinuation", "playlistPanelContinuation"]), fields(vec![("contents", list(item(), 3)), ("items", list(item(), 2)), ("continuations", continuations())])),
+        ]);
+        let rest = fields(vec![
+            ("header", header()),
+            ("continuationContents", cont_contents),
+            ("onResponseReceivedActions", list(fields(vec![("appendContinuationItemsAction", fields(vec![("continuationItems", list(item(), 3))]))]), 2)),
+            ("actions", list(endpoint(), 2)),
+        ]);
+        // Every response kind has `contents`; most bugs live under it.
+        gens::tuple((or_junk(contents), rest)).map(|(c, mut v)| {
+            v["contents"] = c;
+            v
+        })
+    }
+
+    #[tear_pbt::test]
+    fn parsers_keep_their_output_contract() {
+        property(response(), |cx, v| {
+            let p = parse_page(&v);
+            cx.collect(match (p.sections.len(), p.tabs.len()) {
+                (0, 0) => "no sections or tabs",
+                (_, 0) => "sections",
+                _ => "tabs",
+            });
+            if let Err(e) = check_all(&v) {
+                prop_assert!(false, "{e}\nresponse: {v}");
+            }
+        })
+        .check();
+    }
+
+    // ---------- captured responses, mutated ----------
+
+    /// Responses captured from music.youtube.com (`.capture/`, gitignored).
+    fn captures() -> &'static [Value] {
+        static ALL: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+        ALL.get_or_init(|| {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".capture");
+            let mut out = Vec::new();
+            let mut files: Vec<_> = std::fs::read_dir(&dir).expect(".capture/ holds captured responses").flatten().map(|e| e.path()).collect();
+            files.sort();
+            for f in files {
+                let Ok(v) = serde_json::from_slice::<Value>(&std::fs::read(&f).unwrap_or_default()) else { continue };
+                match v {
+                    // Request logs: the response body is a JSON string.
+                    Value::Array(rs) => out.extend(rs.iter().filter_map(|r| r["resp"].as_str()).filter_map(|s| serde_json::from_str(s).ok())),
+                    v => out.push(v),
+                }
+            }
+            out
+        })
+    }
+
+    /// JSON pointers to every node under `v`.
+    fn pointers(v: &Value, at: String, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => m.iter().for_each(|(k, x)| pointers(x, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), out)),
+            Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| pointers(x, format!("{at}/{i}"), out)),
+            _ => {}
+        }
+        out.push(at);
+    }
+
+    #[tear_pbt::test]
+    #[ignore = "needs captured responses in .capture/ (gitignored); run with --ignored"]
+    fn captured_responses_survive_mutation() {
+        let edit = gens::tuple((gens::u64_range(0..=u64::MAX), gens::usize_range(0..=7)));
+        property(gens::tuple((gens::usize_range(0..=10_000), gens::vec(edit, 0..=6))), |cx, (pick, edits)| {
+            let all = captures();
+            assume!(!all.is_empty());
+            let mut v = all[pick % all.len()].clone();
+            cx.collect(if edits.is_empty() { "as captured" } else { "mutated" });
+            for (at, kind) in &edits {
+                let mut ps = Vec::new();
+                pointers(&v, String::new(), &mut ps);
+                let p = &ps[(*at % ps.len() as u64) as usize];
+                let replacement = match kind {
+                    0 => Value::Null,
+                    1 => json!(""),
+                    2 => json!({}),
+                    3 => json!([]),
+                    4 => json!("x"),
+                    5 => json!(0),
+                    // Duplicate a subtree next to itself.
+                    6 => json!([v.pointer(p).cloned().unwrap_or_default(), v.pointer(p).cloned().unwrap_or_default()]),
+                    _ => {
+                        // Delete the node.
+                        if let Some((parent, key)) = p.rsplit_once('/')
+                            && let Some(c) = v.pointer_mut(parent)
+                        {
+                            match c {
+                                Value::Object(m) => drop(m.remove(&key.replace("~1", "/").replace("~0", "~"))),
+                                Value::Array(a) => {
+                                    if let Ok(i) = key.parse::<usize>() {
+                                        a.remove(i);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if let Some(slot) = v.pointer_mut(p) {
+                    *slot = replacement;
+                }
+            }
+            if let Err(e) = check_all(&v) {
+                prop_assert!(false, "capture #{} with edits {edits:?}: {e}", pick % all.len());
+            }
+        })
+        .check();
+    }
+}
