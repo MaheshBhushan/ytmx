@@ -109,6 +109,122 @@ fn next_body(endpoint: &Value) -> Value {
     b
 }
 
+// ---------- queue edits ----------
+// Index bookkeeping without I/O; `Player` wraps each with mpv and prefetch work.
+
+/// The track after `index`; wraps to the start under Repeat::All.
+fn next_index(index: Option<usize>, len: usize, repeat: Repeat) -> Option<usize> {
+    let i = index?;
+    if i + 1 < len {
+        Some(i + 1)
+    } else if repeat == Repeat::All && len > 0 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Insert `items` after the current track (`next`) or at the end; returns where they start.
+fn insert_tracks(queue: &mut Vec<Item>, index: Option<usize>, items: Vec<Item>, next: bool) -> usize {
+    let at = match (index, next) {
+        (Some(i), true) => i + 1,
+        _ => queue.len(),
+    }
+    .min(queue.len());
+    queue.splice(at..at, items.into_iter().map(|mut t| {
+        t.selected = false;
+        t
+    }));
+    at
+}
+
+/// Append radio tracks not already queued; true when anything was added.
+fn append_fresh(queue: &mut Vec<Item>, items: Vec<Item>) -> bool {
+    let mut have: std::collections::HashSet<String> = queue.iter().filter_map(|t| t.video_id.clone()).collect();
+    let before = queue.len();
+    queue.extend(items.into_iter().filter(|t| t.video_id.as_ref().is_some_and(|v| have.insert(v.clone()))).map(|mut t| {
+        t.selected = false;
+        t
+    }));
+    queue.len() > before
+}
+
+/// Move the track at `from` to `to`, keeping `index` on the same track. False when nothing moved.
+fn move_track(queue: &mut Vec<Item>, index: &mut Option<usize>, from: usize, to: usize) -> bool {
+    if from >= queue.len() || to >= queue.len() || from == to {
+        return false;
+    }
+    let t = queue.remove(from);
+    queue.insert(to, t);
+    if let Some(i) = index.as_mut() {
+        *i = if *i == from {
+            to
+        } else if from < *i && to >= *i {
+            *i - 1
+        } else if from > *i && to <= *i {
+            *i + 1
+        } else {
+            *i
+        };
+    }
+    true
+}
+
+#[derive(Debug, PartialEq)]
+enum Removed {
+    /// The playing track went away; `index` points at the one that took its place.
+    Current,
+    /// The playing track was the last one; nothing is current now.
+    Ended,
+    /// Another track went away while one plays.
+    Other,
+    /// Nothing was playing.
+    Idle,
+}
+
+/// Remove the track at `at`, keeping `index` on the same track. None when `at` is out of range.
+fn remove_track(queue: &mut Vec<Item>, index: &mut Option<usize>, at: usize) -> Option<Removed> {
+    if at >= queue.len() {
+        return None;
+    }
+    queue.remove(at);
+    Some(match *index {
+        Some(i) if i == at && at < queue.len() => Removed::Current,
+        Some(i) if i == at => {
+            *index = None;
+            Removed::Ended
+        }
+        Some(i) => {
+            if at < i {
+                *index = Some(i - 1);
+            }
+            Removed::Other
+        }
+        None => Removed::Idle,
+    })
+}
+
+/// Keep only the current track (or nothing).
+fn clear_queue(queue: &mut Vec<Item>, index: &mut Option<usize>) {
+    match *index {
+        Some(i) => {
+            let cur = queue.remove(i);
+            *queue = vec![cur];
+            *index = Some(0);
+        }
+        None => queue.clear(),
+    }
+}
+
+/// Shuffle the tracks after the current one.
+fn shuffle_upcoming<R: rand::Rng + ?Sized>(queue: &mut [Item], index: Option<usize>, rng: &mut R) {
+    use rand::seq::SliceRandom;
+    let from = index.map(|i| i + 1).unwrap_or(0);
+    if from < queue.len() {
+        queue[from..].shuffle(rng);
+    }
+}
+
 async fn load_next(api: &Api, body: Value) -> Result<Loaded, String> {
     let wanted = body.get("videoId").and_then(Value::as_str).map(String::from);
     let r = api.next(body).await.map_err(|e| format!("{e:#}"))?;
@@ -171,14 +287,7 @@ impl Player {
     }
 
     fn next_index(&self) -> Option<usize> {
-        let i = self.index?;
-        if i + 1 < self.queue.len() {
-            Some(i + 1)
-        } else if self.repeat == Repeat::All && !self.queue.is_empty() {
-            Some(0)
-        } else {
-            None
-        }
+        next_index(self.index, self.queue.len(), self.repeat)
     }
 
     fn start(&mut self, i: usize) {
@@ -310,15 +419,9 @@ impl Player {
         self.extending = false;
         match res {
             Ok(l) => {
-                let have: std::collections::HashSet<String> = self.queue.iter().filter_map(|t| t.video_id.clone()).collect();
-                let fresh: Vec<Item> = l.items.into_iter().filter(|t| t.video_id.as_ref().is_some_and(|v| !have.contains(v))).collect();
+                let added = append_fresh(&mut self.queue, l.items);
                 // A spent continuation with nothing new ends that radio; autoplay takes over.
-                self.radio_cont = if fresh.is_empty() { None } else { l.cont };
-                let added = !fresh.is_empty();
-                self.queue.extend(fresh.into_iter().map(|mut t| {
-                    t.selected = false;
-                    t
-                }));
+                self.radio_cont = if added { l.cont } else { None };
                 self.publish_queue();
                 if self.advance_after_extend && added {
                     self.advance_after_extend = false;
@@ -437,15 +540,7 @@ impl Player {
                     }
                     Mode::Insert { next } => {
                         let was_empty = self.index.is_none();
-                        let at = match (self.index, next) {
-                            (Some(i), true) => i + 1,
-                            _ => self.queue.len(),
-                        };
-                        let at = at.min(self.queue.len());
-                        self.queue.splice(at..at, l.items.into_iter().map(|mut t| {
-                            t.selected = false;
-                            t
-                        }));
+                        let at = insert_tracks(&mut self.queue, self.index, l.items, next);
                         self.publish_queue();
                         if was_empty {
                             self.start(at);
@@ -604,45 +699,21 @@ impl Player {
                 None => Response { ok: false, error: Some("not in the queue".into()), ..Default::default() },
             },
             Request::Move { from, to } => {
-                if from < self.queue.len() && to < self.queue.len() && from != to {
-                    let t = self.queue.remove(from);
-                    self.queue.insert(to, t);
-                    if let Some(i) = self.index {
-                        self.index = Some(if i == from {
-                            to
-                        } else if from < i && to >= i {
-                            i - 1
-                        } else if from > i && to <= i {
-                            i + 1
-                        } else {
-                            i
-                        });
-                    }
+                if move_track(&mut self.queue, &mut self.index, from, to) {
                     self.publish_queue();
                     self.invalidate_next().await;
                 }
                 self.ok()
             }
             Request::Clear => {
-                match self.index {
-                    Some(i) => {
-                        let cur = self.queue.remove(i);
-                        self.queue = vec![cur];
-                        self.index = Some(0);
-                    }
-                    None => self.queue.clear(),
-                }
+                clear_queue(&mut self.queue, &mut self.index);
                 self.radio_cont = None;
                 self.publish_queue();
                 self.invalidate_next().await;
                 self.ok()
             }
             Request::Shuffle => {
-                use rand::seq::SliceRandom;
-                let from = self.index.map(|i| i + 1).unwrap_or(0);
-                if from < self.queue.len() {
-                    self.queue[from..].shuffle(&mut rand::rng());
-                }
+                shuffle_upcoming(&mut self.queue, self.index, &mut rand::rng());
                 self.publish_queue();
                 self.invalidate_next().await;
                 self.say("Shuffled the queue");
@@ -711,30 +782,24 @@ impl Player {
     }
 
     async fn remove(&mut self, index: usize) -> Response {
-        if index >= self.queue.len() {
+        let Some(removed) = remove_track(&mut self.queue, &mut self.index, index) else {
             return Response { ok: false, error: Some(format!("no queue entry {}", index + 1)), ..Default::default() };
-        }
-        self.queue.remove(index);
-        match self.index {
-            Some(i) if i == index => {
-                if index < self.queue.len() {
-                    self.publish_queue();
-                    self.start(index);
-                } else {
-                    let _ = self.mpv.cmd(json!(["stop"])).await;
-                    self.index = None;
-                    self.mpv_next = None;
-                    self.publish_queue();
-                }
+        };
+        match removed {
+            Removed::Current => {
+                self.publish_queue();
+                self.start(index);
             }
-            Some(i) => {
-                if index < i {
-                    self.index = Some(i - 1);
-                }
+            Removed::Ended => {
+                let _ = self.mpv.cmd(json!(["stop"])).await;
+                self.mpv_next = None;
+                self.publish_queue();
+            }
+            Removed::Other => {
                 self.publish_queue();
                 self.invalidate_next().await;
             }
-            None => self.publish_queue(),
+            Removed::Idle => self.publish_queue(),
         }
         self.ok()
     }
@@ -894,5 +959,172 @@ pub async fn run() -> Result<()> {
                     }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use super::*;
+    use rand::SeedableRng;
+    use tear_pbt::prelude::*;
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        /// `ytmx add` / enqueue: `n` new tracks, after the current one or at the end.
+        Insert { n: usize, next: bool },
+        /// A radio continuation from a small pool, so repeats are common.
+        Extend(Vec<usize>),
+        Move(usize, usize),
+        Remove(usize),
+        Jump(usize),
+        Clear,
+        Shuffle(u64),
+        Stop,
+        Repeat(bool),
+    }
+
+    fn op() -> Gen<Op> {
+        let i = || gens::usize_range(0..=4);
+        // Adds and index-moving edits dominate, so most runs edit around a playing track.
+        gens::frequency([
+            (4, gens::tuple((gens::usize_range(1..=3), gens::bool())).map(|(n, next)| Op::Insert { n, next })),
+            (2, gens::vec(gens::usize_range(0..=4), 0..=4).map(Op::Extend)),
+            (4, gens::tuple((i(), i())).map(|(a, b)| Op::Move(a, b))),
+            (2, i().map(Op::Remove)),
+            (2, i().map(Op::Jump)),
+            (1, gens::constant(Op::Clear)),
+            (1, gens::u64_range(0..=u64::MAX).map(Op::Shuffle)),
+            (1, gens::constant(Op::Stop)),
+            (1, gens::bool().map(Op::Repeat)),
+        ])
+    }
+
+    fn track(id: String) -> Item {
+        Item { title: id.clone(), video_id: Some(id), selected: true, ..Default::default() }
+    }
+
+    fn ids(q: &[Item]) -> Vec<String> {
+        q.iter().map(|t| t.video_id.clone().unwrap_or_default()).collect()
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    #[tear_pbt::test(runs = 300)]
+    fn queue_edits_keep_the_playing_track() {
+        property(gens::vec(op(), 1..=12), |cx, ops| {
+            let mut queue: Vec<Item> = Vec::new();
+            let mut index: Option<usize> = None;
+            let mut repeat = Repeat::Off;
+            let mut fresh = 0;
+            for op in &ops {
+                let before = ids(&queue);
+                // Indices land in 0..=len: mostly real tracks, sometimes one past the end.
+                let fit = |x: usize| x % (before.len() + 1);
+                let op = &match op {
+                    Op::Move(a, b) => Op::Move(fit(*a), fit(*b)),
+                    Op::Remove(a) => Op::Remove(fit(*a)),
+                    Op::Jump(a) => Op::Jump(fit(*a)),
+                    op => op.clone(),
+                };
+                let cur = index.map(|i| before[i].clone());
+                let mut keeps_current = true;
+                match op {
+                    Op::Insert { n, next } => {
+                        let new: Vec<Item> = (0..*n).map(|k| track(format!("t{}", fresh + k))).collect();
+                        fresh += n;
+                        let want_at = match (index, next) {
+                            (Some(i), true) => i + 1,
+                            _ => before.len(),
+                        };
+                        let at = insert_tracks(&mut queue, index, new, *next);
+                        prop_assert_eq!(at, want_at, "{op:?}");
+                        // The daemon starts the first added track when nothing plays.
+                        if index.is_none() {
+                            index = Some(at);
+                            keeps_current = false;
+                        }
+                        prop_assert!(queue[at..at + n].iter().all(|t| !t.selected), "{op:?}: inserted tracks keep `selected`");
+                    }
+                    Op::Extend(pool) => {
+                        let batch: Vec<Item> = pool.iter().map(|k| track(format!("r{k}"))).collect();
+                        let added = append_fresh(&mut queue, batch);
+                        let after = ids(&queue);
+                        prop_assert_eq!(&after[..before.len()], &before[..], "{op:?} changed queued tracks");
+                        let tail = &after[before.len()..];
+                        prop_assert_eq!(added, !tail.is_empty());
+                        for (k, id) in tail.iter().enumerate() {
+                            prop_assert!(!before.contains(id) && !tail[..k].contains(id), "{op:?}: radio queued {id} twice: {after:?}");
+                        }
+                        for k in pool {
+                            let id = format!("r{k}");
+                            prop_assert!(after.contains(&id), "{op:?}: dropped {id}");
+                        }
+                    }
+                    Op::Move(from, to) => {
+                        let moved = move_track(&mut queue, &mut index, *from, *to);
+                        prop_assert_eq!(moved, *from < before.len() && *to < before.len() && from != to);
+                        prop_assert_eq!(sorted(ids(&queue)), sorted(before.clone()), "{op:?} lost or duplicated tracks");
+                        if moved {
+                            prop_assert_eq!(&ids(&queue)[*to], &before[*from], "{op:?}");
+                        }
+                    }
+                    Op::Remove(at) => {
+                        let r = remove_track(&mut queue, &mut index, *at);
+                        prop_assert_eq!(r.is_some(), *at < before.len());
+                        prop_assert_eq!(queue.len(), before.len() - r.is_some() as usize);
+                        match r {
+                            Some(Removed::Current) => {
+                                keeps_current = false;
+                                prop_assert_eq!(index.map(|i| ids(&queue)[i].clone()), before.get(at + 1).cloned(), "{op:?}: the next track did not take over");
+                            }
+                            Some(Removed::Ended) => {
+                                keeps_current = false;
+                                prop_assert_eq!(index, None);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Op::Jump(j) => {
+                        keeps_current = false;
+                        if *j < queue.len() {
+                            index = Some(*j);
+                        }
+                    }
+                    Op::Clear => {
+                        clear_queue(&mut queue, &mut index);
+                        prop_assert_eq!(queue.len(), index.map_or(0, |_| 1));
+                    }
+                    Op::Shuffle(seed) => {
+                        shuffle_upcoming(&mut queue, index, &mut rand::rngs::StdRng::seed_from_u64(*seed));
+                        let after = ids(&queue);
+                        let keep = index.map_or(0, |i| i + 1);
+                        prop_assert_eq!(&after[..keep], &before[..keep], "{op:?} moved played tracks");
+                        prop_assert_eq!(sorted(after), sorted(before.clone()));
+                    }
+                    Op::Stop => {
+                        keeps_current = false;
+                        index = None;
+                    }
+                    Op::Repeat(all) => repeat = if *all { Repeat::All } else { Repeat::Off },
+                }
+                prop_assert!(index.is_none_or(|i| i < queue.len()), "after {op:?}: index {index:?} past {} tracks", queue.len());
+                if keeps_current {
+                    prop_assert_eq!(index.map(|i| ids(&queue)[i].clone()), cur, "{op:?} changed the playing track");
+                }
+                let n = next_index(index, queue.len(), repeat);
+                prop_assert!(n.is_none_or(|n| n < queue.len()));
+                match (index, repeat) {
+                    (Some(i), _) if i + 1 < queue.len() => prop_assert_eq!(n, Some(i + 1)),
+                    (Some(_), Repeat::All) => prop_assert_eq!(n, Some(0)),
+                    _ => prop_assert_eq!(n, None),
+                }
+            }
+            cx.collect(format!("{} tracks at end", queue.len().min(5)));
+        })
+        .example(vec![Op::Extend(vec![0, 0])])
+        .check();
     }
 }
