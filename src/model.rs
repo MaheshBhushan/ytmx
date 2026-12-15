@@ -670,7 +670,9 @@ fn parse_section_list(sl: &Value, page: &mut Page) {
             }
             "musicMultiSelectMenuItemRenderer" => {
                 let label = format!("Sort: {}", text(&v["title"]));
-                page.actions.extend(action(label, v.get("selectedCommand")));
+                if !page.actions.iter().any(|a| a.label == label) {
+                    page.actions.extend(action(label, v.get("selectedCommand")));
+                }
                 false
             }
             _ => true,
@@ -945,10 +947,8 @@ mod parse_props {
 
     fn check_page(p: &Page) -> Result<(), String> {
         p.actions.iter().try_for_each(|a| check_action(a, "page actions"))?;
-        // Header buttons are deduped by label. Sort options are copied from the
-        // server's menu as they come; real menus never repeat a title.
         let mut seen = std::collections::HashSet::new();
-        if let Some(a) = p.actions.iter().filter(|a| !a.label.starts_with("Sort: ")).find(|a| !seen.insert(&a.label)) {
+        if let Some(a) = p.actions.iter().find(|a| !seen.insert(&a.label)) {
             return Err(format!("page actions repeat {:?}", a.label));
         }
         for t in &p.tabs {
