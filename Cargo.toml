@@ -42,3 +42,6 @@ windows = { version = "0.62.2", features = ["Win32_Media_Audio", "Win32_Media_Au
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
+
+[dev-dependencies]
+tear-pbt = { git = "https://github.com/anomalyco/tear" }

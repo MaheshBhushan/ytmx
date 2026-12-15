@@ -7,7 +7,7 @@ use crate::exec::{self, Outcome};
 use crate::ipc::{Client, Repeat, Request, State};
 use crate::model::{self, Action, Item, Kind, Page};
 use crate::{Cmd, PlaylistCmd};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::IsTerminal;
@@ -248,7 +248,7 @@ fn parse_target(s: &str) -> Option<Target> {
             return Some(Target::Item(browse_item(&format!("VL{l}"))));
         }
         if let Some(rest) = s.split("youtu.be/").nth(1) {
-            return Some(Target::Item(video_item(&rest[..rest.len().min(11)])));
+            return Some(Target::Item(video_item(&rest.chars().take(11).collect::<String>())));
         }
         for marker in ["/channel/", "/browse/"] {
             if let Some(rest) = s.split(marker).nth(1) {
@@ -855,6 +855,7 @@ fn parse_seek(s: &str, absolute: bool) -> Result<(bool, f64)> {
     let neg = s.starts_with('-');
     let body = s.trim_start_matches(['+', '-']);
     let secs = body.split(':').try_fold(0.0, |acc, p| p.parse::<f64>().map(|v| acc * 60.0 + v)).context("seek takes seconds or m:ss")?;
+    ensure!(secs.is_finite(), "seek takes seconds or m:ss");
     let secs = if neg { -secs } else { secs };
     // A bare positive number without --to is relative forward ("seek 30").
     Ok((rel, secs))
@@ -952,4 +953,37 @@ async fn playlist_cmd(api: &Api, pc: PlaylistCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod props {
+    use super::*;
+    use tear_pbt::prelude::*;
+
+    #[tear_pbt::test]
+    fn parse_target_never_panics() {
+        let prefix = gens::constant_from(["", "youtu.be/", "https://youtube.com/watch?v=", "music.youtube.com/channel/", "youtube.com/playlist?list=", "PL", "UC", "MPRE"]);
+        let tail = gens::vec(gens::constant_from(['a', 'Z', '9', '-', '_', '?', '/', '&', '=', 'é', '界']), 0..=16).map(|cs| cs.into_iter().collect::<String>());
+        property(gens::tuple((prefix, tail)), |_cx, (p, t)| {
+            let s = format!("{p}{t}");
+            // Bare numbers and `page` read the last listing from disk.
+            assume!(s.trim().parse::<usize>().is_err() && s.trim() != "page");
+            let _ = parse_target(&s);
+        })
+        .example(("youtu.be/", "aaaaé界界".to_string()))
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn parse_seek_gives_finite_seconds() {
+        let s = gens::vec(gens::constant_from(["1", "30", ":", "+", "-", ".", "e9", "nan", "inf"]), 1..=5).map(|ts| ts.concat());
+        property(gens::tuple((s, gens::bool())), |_cx, (s, absolute)| {
+            if let Ok((_, secs)) = parse_seek(&s, absolute) {
+                prop_assert!(secs.is_finite(), "parse_seek({s:?}) = {secs}");
+            }
+        })
+        .example(("nan".to_string(), false))
+        .example(("1:inf".to_string(), true))
+        .check();
+    }
 }

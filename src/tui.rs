@@ -1916,3 +1916,79 @@ pub async fn run() -> Result<()> {
         }
     res
 }
+
+#[cfg(test)]
+mod props {
+    use super::*;
+    use tear_pbt::prelude::*;
+
+    /// ASCII, a wide CJK char, a Devanagari conjunct (क्ष), a combining
+    /// accent, an emoji: the widths that disagree between layouts.
+    fn text() -> Gen<String> {
+        gens::vec(gens::constant_from(['a', 'b', ' ', '界', 'क', '्', 'ष', '\u{301}', '😀']), 0..=24)
+            .map(|cs| cs.into_iter().collect())
+    }
+
+    #[tear_pbt::test]
+    fn trunc_fits_width() {
+        property(gens::tuple((text(), gens::usize_range(1..=12))), |_cx, (s, width)| {
+            let out = trunc(&s, width);
+            prop_assert!(cw(&out) <= width, "trunc({s:?}, {width}) = {out:?} is {} cells", cw(&out));
+            if cw(&s) <= width {
+                prop_assert_eq!(&out, &s);
+            }
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn wrap_fits_width_and_keeps_words() {
+        property(gens::tuple((text(), gens::usize_range(0..=16))), |_cx, (s, width)| {
+            let rows = wrap(&s, width);
+            for r in &rows {
+                prop_assert!(cw(r) <= width.max(10) || !r.contains(' '), "row {r:?} overflows {width}");
+            }
+            let joined = rows.join(" ");
+            let want: Vec<&str> = s.split(' ').filter(|w| !w.is_empty()).collect();
+            let got: Vec<&str> = joined.split(' ').filter(|w| !w.is_empty()).collect();
+            prop_assert_eq!(got, want);
+        })
+        .check();
+    }
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        Build(u16),
+        Move(isize),
+    }
+
+    #[tear_pbt::test]
+    fn cursor_stays_on_an_item() {
+        let section = gens::tuple((gens::bool(), gens::option(text()), gens::usize_range(0..=3)));
+        let op = gens::one_of([gens::u16_range(0..=40).map(Op::Build), gens::isize_range(-5..=5).map(Op::Move)]);
+        property(gens::tuple((gens::vec(section, 0..=4), gens::vec(op, 1..=10))), |_cx, (sections, ops)| {
+            let mut v = View::new(0, "t");
+            v.page.sections = sections
+                .iter()
+                .map(|(titled, text, n)| Section {
+                    title: if *titled { "S".into() } else { String::new() },
+                    text: text.clone(),
+                    items: vec![Item { title: "i".into(), ..Default::default() }; *n],
+                    ..Default::default()
+                })
+                .collect();
+            v.build_rows(40);
+            for op in &ops {
+                match op {
+                    Op::Build(w) => v.build_rows(*w),
+                    Op::Move(d) => v.move_by(*d),
+                }
+                if v.rows.iter().any(|r| matches!(r, Row::Item(..))) {
+                    prop_assert!(v.item().is_some(), "after {op:?} cursor {} is not on an item", v.cursor);
+                }
+                prop_assert!(v.rows.is_empty() || v.cursor < v.rows.len(), "cursor {} past {} rows", v.cursor, v.rows.len());
+            }
+        })
+        .check();
+    }
+}
