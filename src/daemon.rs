@@ -67,6 +67,8 @@ struct Player {
     qver: u64,
     paused: bool,
     loading: bool,
+    /// The current track ended or failed with nothing to follow it: mpv is silent.
+    idle: bool,
     position: f64,
     duration: f64,
     volume: f64,
@@ -299,6 +301,7 @@ impl Player {
         self.pepoch += 1;
         self.mpv_next = None;
         self.loading = true;
+        self.idle = false;
         self.retries = 0;
         self.error = None;
         self.position = 0.0;
@@ -319,6 +322,7 @@ impl Player {
         self.mpv_next = None;
         self.index = None;
         self.loading = false;
+        self.idle = false;
         self.position = 0.0;
     }
 
@@ -348,6 +352,8 @@ impl Player {
                 if self.failures < 5
                     && let Some(n) = self.next_index() {
                         self.start(n);
+                    } else {
+                        self.idle = true;
                     }
             }
         }
@@ -381,7 +387,7 @@ impl Player {
     }
 
     async fn on_prefetched(&mut self, pepoch: u64, vid: String, res: Result<Stream, String>) {
-        if pepoch != self.pepoch || self.loading || self.mpv_next.is_some() {
+        if pepoch != self.pepoch || self.loading || self.idle || self.mpv_next.is_some() {
             return;
         }
         let Some(n) = self.next_index() else { return };
@@ -389,7 +395,8 @@ impl Player {
             return;
         }
         if let Ok(s) = res
-            && let Ok(id) = self.mpv.load(&s.url, "append", s.user_agent.as_deref()).await {
+            // "-play": the current track may have just ended, its event still on the way.
+            && let Ok(id) = self.mpv.load(&s.url, "append-play", s.user_agent.as_deref()).await {
                 self.mpv_next = Some((vid, id));
             }
     }
@@ -513,7 +520,10 @@ impl Player {
                 }
             }
             Some("end-file") => match ev["reason"].as_str() {
-                Some("eof") if self.mpv_next.is_none() && !self.loading => self.advance(false).await,
+                Some("eof") if self.mpv_next.is_none() && !self.loading => {
+                    self.idle = true;
+                    self.advance(false).await;
+                }
                 Some("error") if !self.loading => {
                     // Usually an expired URL: resolve it again, twice at most.
                     if let Some(i) = self.index {
@@ -525,6 +535,7 @@ impl Player {
                             self.start(i);
                             self.retries = tries;
                         } else {
+                            self.idle = self.mpv_next.is_none();
                             self.say("Playback failed");
                         }
                     }
@@ -556,10 +567,10 @@ impl Player {
                         Response { ok: true, message: Some(format!("Playing {first}")), ..Default::default() }
                     }
                     Mode::Insert { next } => {
-                        let was_empty = self.index.is_none();
+                        let silent = self.index.is_none() || self.idle;
                         let at = insert_tracks(&mut self.queue, self.index, l.items, next);
                         self.publish_queue();
-                        if was_empty {
+                        if silent {
                             self.start(at);
                         } else {
                             self.invalidate_next().await;
@@ -916,6 +927,7 @@ pub async fn run() -> Result<()> {
         qver: 0,
         paused: false,
         loading: false,
+        idle: false,
         position: 0.0,
         duration: 0.0,
         volume: start_level.map(|l| l.volume).unwrap_or(persist.volume),
@@ -1268,6 +1280,7 @@ mod player_tests {
                 qver: 0,
                 paused: false,
                 loading: false,
+                idle: false,
                 position: 0.0,
                 duration: 0.0,
                 volume: 50.0,
@@ -1371,5 +1384,19 @@ mod player_tests {
         r.request(Request::Remove { index: 0 }).await;
         r.settle().await;
         assert_eq!((r.heard(), r.shown(), r.p.loading), (None, None, false));
+    }
+
+    #[tokio::test]
+    async fn a_song_added_after_the_queue_ended_starts() {
+        for next in [false, true] {
+            let mut r = Rig::new(false).await;
+            r.add(&["a"], false).await;
+            r.settle().await;
+            r.finish().await;
+            assert_eq!(r.heard(), None);
+            r.add(&["b"], next).await;
+            r.settle().await;
+            assert_eq!((r.heard().as_deref(), r.shown().as_deref()), (Some("b"), Some("b")));
+        }
     }
 }

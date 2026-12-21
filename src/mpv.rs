@@ -103,7 +103,7 @@ impl Mpv {
         self.cmd(json!(["observe_property", id, prop])).await.map(|_| ())
     }
 
-    /// `mode` is "replace" or "append". Returns the playlist entry id that
+    /// `mode` is "replace" or "append-play". Returns the playlist entry id that
     /// mpv's `start-file` and `end-file` events carry (mpv 0.33 or newer).
     pub async fn load(&self, url: &str, mode: &str, user_agent: Option<&str>) -> Result<i64> {
         let mut opts = serde_json::Map::new();
