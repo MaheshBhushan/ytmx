@@ -83,6 +83,8 @@ struct Player {
     /// (video id, mpv playlist entry id) appended to mpv after the current track.
     mpv_next: Option<(String, i64)>,
     failures: u32,
+    /// Times the current track was restarted because mpv could not play it.
+    retries: u32,
     error: Option<String>,
     toast: Option<String>,
     toast_id: u64,
@@ -297,6 +299,7 @@ impl Player {
         self.pepoch += 1;
         self.mpv_next = None;
         self.loading = true;
+        self.retries = 0;
         self.error = None;
         self.position = 0.0;
         self.duration = 0.0;
@@ -501,14 +504,15 @@ impl Player {
             Some("end-file") => match ev["reason"].as_str() {
                 Some("eof") if self.mpv_next.is_none() && !self.loading => self.advance(false).await,
                 Some("error") if !self.loading => {
-                    // Usually an expired URL; re-resolve once.
+                    // Usually an expired URL: resolve it again, twice at most.
                     if let Some(i) = self.index {
                         if let Some(v) = self.vid(i) {
                             self.res.forget(&v);
                         }
-                        self.failures += 1;
-                        if self.failures < 3 {
+                        let tries = self.retries + 1;
+                        if tries < 3 {
                             self.start(i);
+                            self.retries = tries;
                         } else {
                             self.say("Playback failed");
                         }
@@ -516,6 +520,7 @@ impl Player {
                 }
                 _ => {}
             },
+            Some("playback-restart") => self.retries = 0,
             Some("mpv-exited") => {
                 eprintln!("mpv exited; stopping daemon");
                 crate::paths::remove_socket("player");
@@ -921,6 +926,7 @@ pub async fn run() -> Result<()> {
         pepoch: 0,
         mpv_next: None,
         failures: 0,
+        retries: 0,
         error: None,
         toast: None,
         toast_id: 0,
@@ -1272,6 +1278,7 @@ mod player_tests {
                 pepoch: 0,
                 mpv_next: None,
                 failures: 0,
+                retries: 0,
                 error: None,
                 toast: None,
                 toast_id: 0,
@@ -1334,5 +1341,22 @@ mod player_tests {
         assert_eq!((r.heard().as_deref(), r.p.index), (Some("a"), Some(1)));
         r.finish().await;
         assert_eq!((r.heard().as_deref(), r.p.index), (Some("b"), Some(2)));
+    }
+
+    #[tokio::test]
+    async fn a_broken_stream_is_retried_twice() {
+        let mut r = Rig::new(false).await;
+        r.add(&["a"], false).await;
+        r.settle().await;
+        let first = r.p.epoch;
+        for _ in 0..10 {
+            let entry = r.mpv.lock().unwrap().last_id;
+            r.p.on_mpv(json!({ "event": "end-file", "reason": "error", "playlist_entry_id": entry })).await;
+            // yt-dlp keeps finding a URL; mpv keeps failing to open it.
+            r.p.res.put("a");
+            r.settle().await;
+        }
+        assert_eq!(r.p.epoch - first, 2);
+        assert_eq!(r.p.toast.as_deref(), Some("Playback failed"));
     }
 }
