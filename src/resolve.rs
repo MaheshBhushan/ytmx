@@ -43,16 +43,21 @@ pub fn find_ytdlp() -> Option<PathBuf> {
     })
 }
 
-/// Netscape cookie jar for yt-dlp, used only when a track needs sign-in.
-fn write_cookie_jar(session: &crate::auth::Session) -> Option<PathBuf> {
+/// A `Cookie:` header as a Netscape cookie file. Anything without a "=",
+/// like the end of a header closed with ";", is skipped.
+fn cookie_jar(header: &str) -> String {
     let mut out = String::from("# Netscape HTTP Cookie File\n");
-    for kv in session.cookie.split(';') {
-        let (k, v) = kv.trim().split_once('=')?;
+    for (k, v) in header.split(';').filter_map(|kv| kv.trim().split_once('=')) {
         let secure = if k.starts_with("__Secure") || k.starts_with("__Host") { "TRUE" } else { "FALSE" };
         out.push_str(&format!(".youtube.com\tTRUE\t/\t{secure}\t{}\t{k}\t{v}\n", now() + 86_400 * 30));
     }
+    out
+}
+
+/// The cookie file for yt-dlp, used only when a track needs sign-in.
+fn write_cookie_jar(session: &crate::auth::Session) -> Option<PathBuf> {
     let p = crate::paths::cache_dir().join("cookies.txt");
-    crate::paths::write_private(&p, out.as_bytes()).ok()?;
+    crate::paths::write_private(&p, cookie_jar(&session.cookie).as_bytes()).ok()?;
     Some(p)
 }
 
@@ -137,5 +142,15 @@ impl Resolver {
 
     pub fn put(&self, id: &str) {
         self.cache.lock().unwrap().insert(id.into(), Stream { url: format!("http://stream/{id}"), user_agent: None, expires: u64::MAX });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_trailing_semicolon_keeps_the_cookies() {
+        let jar = super::cookie_jar("SAPISID=x; __Secure-3PAPISID=y=;");
+        let cookies: Vec<&str> = jar.lines().skip(1).filter_map(|l| l.split_once("\tTRUE\t/\t").map(|(_, r)| r.rsplit('\t').next().unwrap())).collect();
+        assert_eq!(cookies, ["x", "y="]);
     }
 }
