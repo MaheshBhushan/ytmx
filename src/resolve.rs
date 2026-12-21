@@ -127,3 +127,15 @@ impl Resolver {
         Ok(Stream { url, user_agent: ua, expires })
     }
 }
+
+#[cfg(test)]
+impl Resolver {
+    /// Knows only the streams added with `put`; anything else fails to resolve.
+    pub fn stub() -> Arc<Self> {
+        Arc::new(Resolver { ytdlp: PathBuf::from("no-such-yt-dlp"), cookies: None, cache: Mutex::default(), inflight: Mutex::default() })
+    }
+
+    pub fn put(&self, id: &str) {
+        self.cache.lock().unwrap().insert(id.into(), Stream { url: format!("http://stream/{id}"), user_agent: None, expires: u64::MAX });
+    }
+}

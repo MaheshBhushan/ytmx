@@ -14,7 +14,8 @@ pub struct Mpv {
     writer: Mutex<WriteHalf<Conn>>,
     pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     next_id: AtomicU64,
-    _child: tokio::process::Child,
+    /// Kills mpv on drop; None for the tests' fake.
+    _child: Option<tokio::process::Child>,
 }
 
 impl Mpv {
@@ -73,7 +74,7 @@ impl Mpv {
             }
             let _ = events.send(json!({ "event": "mpv-exited" }));
         });
-        Ok(Arc::new(Mpv { writer: Mutex::new(w), pending, next_id: AtomicU64::new(1), _child: child }))
+        Ok(Arc::new(Mpv { writer: Mutex::new(w), pending, next_id: AtomicU64::new(1), _child: Some(child) }))
     }
 
     pub async fn cmd(&self, args: Value) -> Result<Value> {
@@ -102,12 +103,34 @@ impl Mpv {
         self.cmd(json!(["observe_property", id, prop])).await.map(|_| ())
     }
 
-    /// `mode` is "replace" or "append".
-    pub async fn load(&self, url: &str, mode: &str, user_agent: Option<&str>) -> Result<()> {
+    /// `mode` is "replace" or "append". Returns the playlist entry id that
+    /// mpv's `start-file` and `end-file` events carry (mpv 0.33 or newer).
+    pub async fn load(&self, url: &str, mode: &str, user_agent: Option<&str>) -> Result<i64> {
         let mut opts = serde_json::Map::new();
         if let Some(ua) = user_agent {
             opts.insert("user-agent".into(), json!(ua));
         }
-        self.cmd(json!({ "name": "loadfile", "url": url, "flags": mode, "options": opts })).await.map(|_| ())
+        let r = self.cmd(json!({ "name": "loadfile", "url": url, "flags": mode, "options": opts })).await?;
+        r["playlist_entry_id"].as_i64().context("mpv returned no playlist entry id (mpv 0.33 or newer is required)")
+    }
+}
+
+#[cfg(test)]
+impl Mpv {
+    /// A client for a scripted mpv at the other end of `conn`.
+    pub fn fake(conn: Conn) -> Arc<Mpv> {
+        let (r, w) = tokio::io::split(conn);
+        let pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
+        let p2 = pending.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: Value = serde_json::from_str(&line).expect("JSON");
+                if let Some(tx) = v["request_id"].as_u64().and_then(|id| p2.lock().unwrap().remove(&id)) {
+                    let _ = tx.send(v);
+                }
+            }
+        });
+        Arc::new(Mpv { writer: Mutex::new(w), pending, next_id: AtomicU64::new(1), _child: None })
     }
 }

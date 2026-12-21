@@ -80,8 +80,8 @@ struct Player {
     advance_after_extend: bool,
     epoch: u64,
     pepoch: u64,
-    /// (video id, url) appended to mpv after the current track.
-    mpv_next: Option<(String, String)>,
+    /// (video id, mpv playlist entry id) appended to mpv after the current track.
+    mpv_next: Option<(String, i64)>,
     failures: u32,
     error: Option<String>,
     toast: Option<String>,
@@ -375,8 +375,8 @@ impl Player {
             return;
         }
         if let Ok(s) = res
-            && self.mpv.load(&s.url, "append", s.user_agent.as_deref()).await.is_ok() {
-                self.mpv_next = Some((vid, s.url));
+            && let Ok(id) = self.mpv.load(&s.url, "append", s.user_agent.as_deref()).await {
+                self.mpv_next = Some((vid, id));
             }
     }
 
@@ -459,9 +459,10 @@ impl Player {
     }
 
     /// mpv moved to the appended track on its own (or via playlist-next).
-    async fn on_path(&mut self, path: &str) {
-        let Some((vid, url)) = self.mpv_next.clone() else { return };
-        if url != path {
+    /// Matched by entry id: a song queued twice in a row has the same URL.
+    async fn on_started(&mut self, entry: i64) {
+        let Some((vid, id)) = self.mpv_next.clone() else { return };
+        if id != entry {
             return;
         }
         if let Some(n) = self.next_index()
@@ -484,11 +485,6 @@ impl Player {
             Some("property-change") => {
                 let d = &ev["data"];
                 match ev["name"].as_str() {
-                    Some("path") => {
-                        if let Some(p) = d.as_str() {
-                            self.on_path(p).await;
-                        }
-                    }
                     Some("pause") => self.paused = d.as_bool().unwrap_or(false),
                     // With a system mixer mpv stays at 100; its volume isn't the one shown.
                     Some("volume") if self.mixer.is_none() => self.volume = d.as_f64().unwrap_or(self.volume),
@@ -496,6 +492,11 @@ impl Player {
                     _ => return,
                 }
                 self.publish();
+            }
+            Some("start-file") => {
+                if let Some(id) = ev["playlist_entry_id"].as_i64() {
+                    self.on_started(id).await;
+                }
             }
             Some("end-file") => match ev["reason"].as_str() {
                 Some("eof") if self.mpv_next.is_none() && !self.loading => self.advance(false).await,
@@ -884,7 +885,7 @@ pub async fn run() -> Result<()> {
         m.watch(vol_tx);
     }
     let mpv = Mpv::spawn(if mixer.is_some() { 100.0 } else { persist.volume }, ev_tx).await?;
-    for (i, p) in ["path", "pause", "volume", "duration"].iter().enumerate() {
+    for (i, p) in ["pause", "volume", "duration"].iter().enumerate() {
         mpv.observe(i as u64 + 1, p).await?;
     }
     if persist.repeat == Repeat::One {
@@ -1126,5 +1127,212 @@ mod props {
         })
         .example(vec![Op::Extend(vec![0, 0])])
         .check();
+    }
+}
+
+/// The real `Player` against a scripted mpv.
+#[cfg(test)]
+mod player_tests {
+    use super::*;
+    use interprocess::local_socket::GenericFilePath;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    /// mpv's playlist, reacting to the daemon's commands as mpv 0.41 does.
+    #[derive(Default)]
+    struct FakeMpv {
+        list: Vec<(i64, String)>,
+        cur: Option<usize>,
+        last_id: i64,
+        events: VecDeque<Value>,
+    }
+
+    impl FakeMpv {
+        fn playing(&self) -> Option<String> {
+            self.cur.map(|i| self.list[i].1.clone())
+        }
+
+        fn end(&mut self, reason: &str) {
+            if let Some(i) = self.cur.take() {
+                self.events.push_back(json!({ "event": "end-file", "reason": reason, "playlist_entry_id": self.list[i].0 }));
+            }
+        }
+
+        fn play(&mut self, i: usize) {
+            if let Some((id, _)) = self.list.get(i) {
+                self.events.push_back(json!({ "event": "start-file", "playlist_entry_id": id }));
+                self.cur = Some(i);
+            }
+        }
+
+        /// The current track plays to its end.
+        fn finish(&mut self) {
+            if let Some(i) = self.cur {
+                self.end("eof");
+                self.play(i + 1);
+            }
+        }
+
+        fn command(&mut self, c: &Value) -> Value {
+            if c["name"] == "loadfile" {
+                self.last_id += 1;
+                let entry = (self.last_id, c["url"].as_str().expect("url").rsplit('/').next().expect("id").to_string());
+                if c["flags"] == "replace" {
+                    self.end("stop");
+                    self.list = vec![entry];
+                    self.play(0);
+                } else {
+                    self.list.push(entry);
+                    if c["flags"] == "append-play" && self.cur.is_none() {
+                        self.play(self.list.len() - 1);
+                    }
+                }
+                return json!({ "playlist_entry_id": self.last_id });
+            }
+            match c[0].as_str() {
+                Some("playlist-next") => {
+                    let next = self.cur.map_or(0, |i| i + 1);
+                    self.end("stop");
+                    self.play(next);
+                }
+                Some("playlist-play-index") => {
+                    self.end("stop");
+                    self.play(c[1].as_u64().expect("index") as usize);
+                }
+                Some("playlist-clear") => {
+                    let cur = self.cur.map(|i| self.list[i].clone());
+                    self.cur = cur.as_ref().map(|_| 0);
+                    self.list = cur.into_iter().collect();
+                }
+                Some("playlist-remove") => {
+                    self.list.remove(0);
+                    self.cur = self.cur.map(|i| i - 1);
+                }
+                Some("stop") => {
+                    self.end("stop");
+                    self.list.clear();
+                }
+                _ => {}
+            }
+            Value::Null
+        }
+    }
+
+    struct Rig {
+        p: Player,
+        int: mpsc::UnboundedReceiver<Internal>,
+        mpv: Arc<Mutex<FakeMpv>>,
+    }
+
+    fn tracks(ids: &[&str]) -> Vec<Item> {
+        ids.iter().map(|id| Item { title: id.to_string(), video_id: Some(id.to_string()), ..Default::default() }).collect()
+    }
+
+    impl Rig {
+        async fn new(autoplay: bool) -> Rig {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("ytmx-test-{}-{n}", std::process::id()));
+            let name = || path.clone().to_fs_name::<GenericFilePath>().expect("socket name");
+            let listener = ListenerOptions::new().name(name()).create_tokio().expect("listener");
+            let mpv: Arc<Mutex<FakeMpv>> = Arc::default();
+            let fake = mpv.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = tokio::io::split(listener.accept().await.expect("accept"));
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let v: Value = serde_json::from_str(&line).expect("JSON");
+                    let data = fake.lock().unwrap().command(&v["command"]);
+                    let _ = w.write_all(format!("{}\n", json!({ "request_id": v["request_id"], "error": "success", "data": data })).as_bytes()).await;
+                }
+            });
+            let conn = LocalConn::connect(name()).await.expect("connect");
+            let (tx, int) = mpsc::unbounded_channel();
+            let p = Player {
+                api: Api::offline(),
+                res: Resolver::stub(),
+                mpv: Mpv::fake(conn),
+                int: tx,
+                queue: Vec::new(),
+                index: None,
+                qver: 0,
+                paused: false,
+                loading: false,
+                position: 0.0,
+                duration: 0.0,
+                volume: 50.0,
+                muted: false,
+                mixer: None,
+                repeat: Repeat::Off,
+                autoplay,
+                radio_cont: None,
+                extending: false,
+                advance_after_extend: false,
+                epoch: 0,
+                pepoch: 0,
+                mpv_next: None,
+                failures: 0,
+                error: None,
+                toast: None,
+                toast_id: 0,
+                state_tx: watch::channel(State::default()).0,
+                queue_tx: watch::channel((0, Arc::new(Vec::new()))).0,
+            };
+            Rig { p, int, mpv }
+        }
+
+        async fn request(&mut self, r: Request) {
+            self.p.handle(r, oneshot::channel().0).await;
+        }
+
+        async fn add(&mut self, ids: &[&str], next: bool) {
+            ids.iter().for_each(|id| self.p.res.put(id));
+            self.request(Request::Add { items: tracks(ids), next }).await;
+        }
+
+        /// Deliver mpv events and resolved streams until nothing is outstanding.
+        async fn settle(&mut self) {
+            loop {
+                for _ in 0..12 {
+                    tokio::task::yield_now().await;
+                }
+                let ev = self.mpv.lock().unwrap().events.pop_front();
+                if let Some(ev) = ev {
+                    self.p.on_mpv(ev).await;
+                    continue;
+                }
+                match self.int.try_recv() {
+                    Ok(Internal::Resolved { epoch, video_id, res }) => self.p.on_resolved(epoch, video_id, res).await,
+                    Ok(Internal::Prefetched { pepoch, video_id, res }) => self.p.on_prefetched(pepoch, video_id, res).await,
+                    // Radio requests fail offline; tests answer them themselves.
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+        }
+
+        async fn finish(&mut self) {
+            self.mpv.lock().unwrap().finish();
+            self.settle().await;
+        }
+
+        fn heard(&self) -> Option<String> {
+            self.mpv.lock().unwrap().playing()
+        }
+
+        fn shown(&self) -> Option<String> {
+            self.p.index.and_then(|i| self.p.vid(i))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_song_queued_twice_in_a_row_does_not_stall_the_queue() {
+        let mut r = Rig::new(false).await;
+        r.add(&["a", "a", "b"], false).await;
+        r.settle().await;
+        r.finish().await;
+        assert_eq!((r.heard().as_deref(), r.p.index), (Some("a"), Some(1)));
+        r.finish().await;
+        assert_eq!((r.heard().as_deref(), r.p.index), (Some("b"), Some(2)));
     }
 }

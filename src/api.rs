@@ -262,3 +262,13 @@ impl Api {
         Ok(())
     }
 }
+
+#[cfg(test)]
+impl Api {
+    /// Every request fails at once: tests never reach the network.
+    pub fn offline() -> Api {
+        let proxy = reqwest::Proxy::all("http://127.0.0.1:1").expect("proxy");
+        let http = reqwest::Client::builder().proxy(proxy).build().expect("client");
+        Api { http, session: None, client_version: FALLBACK_CLIENT_VERSION.into(), visitor: None, hl: "en".into(), gl: None }
+    }
+}
