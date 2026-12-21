@@ -15,6 +15,7 @@ mod tui;
 mod update;
 
 use clap::{Parser, Subcommand};
+use std::num::NonZeroUsize;
 
 #[derive(Parser)]
 #[command(name = "ytmx", version, about = "YouTube Music from the terminal: a fast TUI and a scriptable CLI over YouTube Music's own InnerTube API")]
@@ -168,11 +169,11 @@ pub enum Cmd {
     /// Keep playing related music when the queue ends: on/off (no argument toggles).
     Autoplay { mode: Option<String> },
     /// Play queue entry N.
-    Jump { index: usize },
+    Jump { index: NonZeroUsize },
     /// Remove queue entry N.
-    Remove { index: usize },
+    Remove { index: NonZeroUsize },
     /// Move queue entry FROM to TO.
-    Move { from: usize, to: usize },
+    Move { from: NonZeroUsize, to: NonZeroUsize },
     #[command(subcommand)]
     Playlist(PlaylistCmd),
     Subscribe { target: String },

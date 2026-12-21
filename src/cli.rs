@@ -525,9 +525,9 @@ pub async fn run(cmd: Cmd, json_out: bool) -> Result<()> {
         Cmd::Stop => return ctl(Request::Stop).await,
         Cmd::Clear => return ctl(Request::Clear).await,
         Cmd::Shuffle => return ctl(Request::Shuffle).await,
-        Cmd::Jump { index } => return ctl(Request::Jump { index: index.saturating_sub(1) }).await,
-        Cmd::Remove { index } => return ctl(Request::Remove { index: index.saturating_sub(1) }).await,
-        Cmd::Move { from, to } => return ctl(Request::Move { from: from.saturating_sub(1), to: to.saturating_sub(1) }).await,
+        Cmd::Jump { index } => return ctl(Request::Jump { index: index.get() - 1 }).await,
+        Cmd::Remove { index } => return ctl(Request::Remove { index: index.get() - 1 }).await,
+        Cmd::Move { from, to } => return ctl(Request::Move { from: from.get() - 1, to: to.get() - 1 }).await,
         Cmd::Quit => {
             return match Client::existing().await {
                 Some(mut c) => {
@@ -1046,6 +1046,15 @@ mod props {
             assert_eq!(ids(url), Some((Some("dQw4w9WgXcQ".into()), None)), "{url}");
         }
         assert_eq!(ids("https://music.youtube.com/playlist?list=PLx"), Some((None, Some("VLPLx".into()))));
+    }
+
+    #[test]
+    fn queue_entries_count_from_one() {
+        use clap::Parser;
+        for args in [&["remove", "0"][..], &["jump", "0"], &["move", "0", "2"], &["move", "2", "0"]] {
+            assert!(crate::Cli::try_parse_from(["ytmx"].iter().chain(args)).is_err(), "{args:?}");
+        }
+        assert!(crate::Cli::try_parse_from(["ytmx", "remove", "1"]).is_ok());
     }
 
     #[tear_pbt::test]
