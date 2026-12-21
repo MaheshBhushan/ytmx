@@ -311,6 +311,17 @@ impl Player {
         self.publish();
     }
 
+    /// Nothing is current any more: silence mpv and drop whatever is still resolving.
+    async fn halt(&mut self) {
+        let _ = self.mpv.cmd(json!(["stop"])).await;
+        self.epoch += 1;
+        self.pepoch += 1;
+        self.mpv_next = None;
+        self.index = None;
+        self.loading = false;
+        self.position = 0.0;
+    }
+
     async fn on_resolved(&mut self, epoch: u64, vid: String, res: Result<Stream, String>) {
         if epoch != self.epoch {
             return;
@@ -763,13 +774,7 @@ impl Player {
                 self.ok()
             }
             Request::Stop => {
-                let _ = self.mpv.cmd(json!(["stop"])).await;
-                self.epoch += 1;
-                self.pepoch += 1;
-                self.mpv_next = None;
-                self.index = None;
-                self.loading = false;
-                self.position = 0.0;
+                self.halt().await;
                 self.publish();
                 self.ok()
             }
@@ -797,8 +802,7 @@ impl Player {
                 self.start(index);
             }
             Removed::Ended => {
-                let _ = self.mpv.cmd(json!(["stop"])).await;
-                self.mpv_next = None;
+                self.halt().await;
                 self.publish_queue();
             }
             Removed::Other => {
@@ -1358,5 +1362,14 @@ mod player_tests {
         }
         assert_eq!(r.p.epoch - first, 2);
         assert_eq!(r.p.toast.as_deref(), Some("Playback failed"));
+    }
+
+    #[tokio::test]
+    async fn a_song_removed_while_loading_does_not_play() {
+        let mut r = Rig::new(false).await;
+        r.add(&["a"], false).await;
+        r.request(Request::Remove { index: 0 }).await;
+        r.settle().await;
+        assert_eq!((r.heard(), r.shown(), r.p.loading), (None, None, false));
     }
 }
