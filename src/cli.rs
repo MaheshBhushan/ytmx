@@ -776,7 +776,7 @@ pub async fn run(cmd: Cmd, json_out: bool) -> Result<()> {
                 return Ok(());
             };
             let rows = l.rows();
-            let gloss = if translate { Some(crate::translate::gloss(&api, &rows).await?) } else { None };
+            let gloss = if translate { Some(crate::translate::gloss(&rows).await?) } else { None };
             if json_out {
                 println!("{}", json!({ "title": it.title, "lyrics": l.text, "lines": l.lines, "source": l.source, "translation": gloss }));
                 return Ok(());

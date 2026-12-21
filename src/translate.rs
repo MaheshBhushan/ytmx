@@ -2,11 +2,24 @@
 //! both the romanization (`dt=rm`) and the English meaning (`dt=t`) of every
 //! line; lines already in English come back empty.
 
-use crate::api::Api;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 const ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&dt=rm";
+
+/// HTTP/1.1 only: Google answers reqwest's HTTP/2 requests to this endpoint
+/// with a 429 "Sorry…" bot page, while the same request over HTTP/1.1 passes.
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(crate::api::USER_AGENT)
+        .http1_only()
+        .gzip(true)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("TLS backend initializes")
+});
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Gloss {
@@ -100,7 +113,7 @@ fn echoes(meaning: &str, said: &str) -> bool {
 }
 
 /// One gloss per line, in order.
-pub async fn gloss(api: &Api, lines: &[impl AsRef<str>]) -> Result<Vec<Gloss>> {
+pub async fn gloss(lines: &[impl AsRef<str>]) -> Result<Vec<Gloss>> {
     let lines: Vec<&str> = lines.iter().map(|l| l.as_ref().trim()).collect();
     let mut out = vec![Gloss::default(); lines.len()];
     let text = lines.join("\n");
@@ -109,8 +122,7 @@ pub async fn gloss(api: &Api, lines: &[impl AsRef<str>]) -> Result<Vec<Gloss>> {
     }
     // POSTed as a form: a song's worth of percent-encoded Indic text outgrows a URL.
     let body = reqwest::Url::parse_with_params("http://x/", [("q", text.as_str())])?.query().unwrap_or_default().to_string();
-    let resp = api
-        .http
+    let resp = HTTP
         .post(ENDPOINT)
         .header("content-type", "application/x-www-form-urlencoded;charset=utf-8")
         .body(body)

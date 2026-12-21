@@ -802,9 +802,9 @@ impl App {
         let rows: Vec<String> = ly.rows().into_iter().map(String::from).collect();
         let vid = vid.clone();
         self.gloss = Some((vid.clone(), None));
-        let (api, tx) = (self.api.clone(), self.tx.clone());
+        let tx = self.tx.clone();
         tokio::spawn(async move {
-            let res = translate::gloss(&api, &rows).await.map_err(|e| format!("{e:#}"));
+            let res = translate::gloss(&rows).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Gloss { vid, res });
         });
     }
