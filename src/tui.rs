@@ -346,7 +346,8 @@ struct App {
     sseq: Arc<AtomicU64>,
     popup: Option<Popup>,
     toast: Option<(String, Instant)>,
-    seen_toast: u64,
+    /// The last player message seen; None until the first state arrives.
+    seen_toast: Option<u64>,
     quit: bool,
     stop_player: bool,
     // Layout from the last draw, for mouse hit-testing.
@@ -358,6 +359,44 @@ struct App {
 }
 
 impl App {
+    fn new(api: Arc<Api>, tx: mpsc::UnboundedSender<Msg>, player: mpsc::UnboundedSender<Request>) -> App {
+        App {
+            api,
+            tx,
+            player,
+            views: vec![View::new(0, NAV[0].0)],
+            next_view: 1,
+            nav: 0,
+            focus: Focus::Main,
+            side: Side::Queue,
+            state: State::default(),
+            state_at: Instant::now(),
+            queue: Vec::new(),
+            qcursor: 0,
+            qscroll: 0,
+            lyrics: None,
+            lyrics_scroll: None,
+            lyric_rows: Vec::new(),
+            repaint: false,
+            translate: false,
+            gloss: None,
+            input: None,
+            suggestions: Vec::new(),
+            scursor: None,
+            sseq: Arc::new(AtomicU64::new(0)),
+            popup: None,
+            toast: None,
+            seen_toast: None,
+            quit: false,
+            stop_player: false,
+            main_area: Rect::default(),
+            list_top: 0,
+            side_area: Rect::default(),
+            bar_area: Rect::default(),
+            last_click: None,
+        }
+    }
+
     fn view(&mut self) -> &mut View {
         self.views.last_mut().expect("a view")
     }
@@ -1248,9 +1287,10 @@ impl App {
             }
             Msg::Player(Event::State(s)) => {
                 let track_changed = s.current.as_ref().and_then(|c| c.video_id.clone()) != self.state.current.as_ref().and_then(|c| c.video_id.clone());
-                if s.toast_id > self.seen_toast {
-                    self.seen_toast = s.toast_id;
-                    if let Some(t) = &s.toast {
+                if self.seen_toast != Some(s.toast_id) {
+                    // The first state's message is from before the TUI opened.
+                    let first = self.seen_toast.replace(s.toast_id).is_none();
+                    if !first && let Some(t) = &s.toast {
                         self.toast = Some((t.clone(), Instant::now()));
                     }
                 }
@@ -1811,41 +1851,7 @@ pub async fn run() -> Result<()> {
     execute!(std::io::stdout(), terminal::EnterAlternateScreen, crossterm::event::EnableMouseCapture)?;
     let mut term = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
 
-    let mut app = App {
-        api,
-        tx,
-        player: ptx,
-        views: Vec::new(),
-        next_view: 1,
-        nav: 0,
-        focus: Focus::Main,
-        side: Side::Queue,
-        state: State::default(),
-        state_at: Instant::now(),
-        queue: Vec::new(),
-        qcursor: 0,
-        qscroll: 0,
-        lyrics: None,
-        lyrics_scroll: None,
-        lyric_rows: Vec::new(),
-        repaint: false,
-        translate: false,
-        gloss: None,
-        input: None,
-        suggestions: Vec::new(),
-        scursor: None,
-        sseq: Arc::new(AtomicU64::new(0)),
-        popup: None,
-        toast: None,
-        seen_toast: u64::MAX,
-        quit: false,
-        stop_player: false,
-        main_area: Rect::default(),
-        list_top: 0,
-        side_area: Rect::default(),
-        bar_area: Rect::default(),
-        last_click: None,
-    };
+    let mut app = App::new(api, tx, ptx);
     if !app.api.signed_in() {
         app.say("Not signed in: run `ytmx login` for your library, likes and playlists");
     }
@@ -1990,5 +1996,55 @@ mod props {
             }
         })
         .check();
+    }
+}
+
+/// The real `App` drawn to a test terminal.
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    struct Rig {
+        app: App,
+        requests: mpsc::UnboundedReceiver<Request>,
+    }
+
+    fn song(id: &str) -> Item {
+        Item { title: id.into(), kind: Kind::Song, video_id: Some(id.into()), ..Default::default() }
+    }
+
+    fn rig() -> Rig {
+        let (player, requests) = mpsc::unbounded_channel();
+        let app = App::new(Arc::new(Api::offline()), mpsc::unbounded_channel().0, player);
+        Rig { app, requests }
+    }
+
+    impl Rig {
+        fn key(&mut self, code: KeyCode) {
+            self.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+
+        fn draw(&mut self) -> Vec<String> {
+            let (w, h) = (120, 30);
+            let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+            term.draw(|f| self.app.draw(f)).expect("draw");
+            let buf = term.backend().buffer();
+            (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect()).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn player_messages_are_shown_once() {
+        let mut r = rig();
+        let mut state = |id: u64, text: &str| {
+            r.app.on_msg(Msg::Player(Event::State(State { toast_id: id, toast: Some(text.into()), ..Default::default() })));
+            r.app.toast.take().map(|(t, _)| t)
+        };
+        assert_eq!(state(4, "from before the TUI opened"), None);
+        assert_eq!(state(5, "skipping").as_deref(), Some("skipping"));
+        assert_eq!(state(5, "skipping"), None);
+        // The daemon restarted: its counter starts over.
+        assert_eq!(state(1, "new").as_deref(), Some("new"));
     }
 }
