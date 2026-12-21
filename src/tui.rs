@@ -32,7 +32,8 @@ const NAV: [(&str, &str); 5] = [("Home", "FEmusic_home"), ("Explore", "FEmusic_e
 
 enum Msg {
     Page { view: u64, res: Result<Outcome, String> },
-    Outcome { res: Result<Outcome, String>, ctx: Option<Item>, toggled: Option<(u64, usize, usize)> },
+    /// `view`: the page the action was run from.
+    Outcome { view: u64, res: Result<Outcome, String>, ctx: Option<Item>, toggled: Option<(u64, usize, usize)> },
     More { view: u64, section: Option<usize>, res: Result<Cont, String> },
     Suggest { seq: u64, items: Vec<Item> },
     Lyrics { vid: String, lyrics: exec::Lyrics },
@@ -541,10 +542,10 @@ impl App {
                 _ => {}
             }
         }
-        let (api, tx) = (self.api.clone(), self.tx.clone());
+        let (api, tx, view) = (self.api.clone(), self.tx.clone(), self.view().id);
         tokio::spawn(async move {
             let res = exec::run(&api, &endpoint, ctx.as_ref()).await.map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Outcome { res, ctx, toggled });
+            let _ = tx.send(Msg::Outcome { view, res, ctx, toggled });
         });
     }
 
@@ -709,7 +710,7 @@ impl App {
         }
     }
 
-    fn on_outcome(&mut self, res: Result<Outcome, String>, ctx: Option<Item>, toggled: Option<(u64, usize, usize)>) {
+    fn on_outcome(&mut self, view: u64, res: Result<Outcome, String>, ctx: Option<Item>, toggled: Option<(u64, usize, usize)>) {
         let out = match res {
             Ok(o) => o,
             Err(e) => {
@@ -747,7 +748,7 @@ impl App {
                 self.focus = Focus::Main;
             }
             Outcome::Reload(sections, cont) => {
-                let v = self.view();
+                let Some(v) = self.views.iter_mut().find(|v| v.id == view) else { return };
                 v.page.sections = sections;
                 v.page.continuation = cont;
                 v.rows_width = 0;
@@ -817,20 +818,20 @@ impl App {
                 if text.is_empty() {
                     return;
                 }
-                let (api, tx) = (self.api.clone(), self.tx.clone());
+                let (api, tx, view) = (self.api.clone(), self.tx.clone(), self.view().id);
                 tokio::spawn(async move {
                     let res = exec::create_playlist(&api, &text, "", "PRIVATE", &video_ids, source.as_deref()).await.map(|_| Outcome::Toast(format!("Created playlist {text}"))).map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(Msg::Outcome { res, ctx: None, toggled: None });
+                    let _ = tx.send(Msg::Outcome { view, res, ctx: None, toggled: None });
                 });
             }
             InputKind::Rename { playlist_id } => {
                 if text.is_empty() {
                     return;
                 }
-                let (api, tx) = (self.api.clone(), self.tx.clone());
+                let (api, tx, view) = (self.api.clone(), self.tx.clone(), self.view().id);
                 tokio::spawn(async move {
                     let res = exec::edit_playlist(&api, &playlist_id, Some(&text), None, None).await.map(|_| Outcome::Toast(format!("Renamed to {text}"))).map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(Msg::Outcome { res, ctx: None, toggled: None });
+                    let _ = tx.send(Msg::Outcome { view, res, ctx: None, toggled: None });
                 });
             }
         }
@@ -1254,7 +1255,7 @@ impl App {
                     }
                 }
             }
-            Msg::Outcome { res, ctx, toggled } => self.on_outcome(res, ctx, toggled),
+            Msg::Outcome { view, res, ctx, toggled } => self.on_outcome(view, res, ctx, toggled),
             Msg::More { view, section, res } => {
                 let Some(v) = self.views.iter_mut().find(|v| v.id == view) else { return };
                 v.loading_more = false;
@@ -2153,5 +2154,16 @@ mod app_tests {
         r.app.on_msg(Msg::Player(Event::Queue { version: 2, items: ["b", "c", "d", "e"].map(song).to_vec() }));
         r.key(KeyCode::Char('2'));
         assert!(r.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_late_sort_leaves_the_page_opened_since_alone() {
+        let mut r = rig();
+        let home = r.app.view().id;
+        r.app.open(json!({"browseEndpoint": {"browseId": "x"}}), "Other", true);
+        let sorted = Outcome::Reload(vec![Section { title: "sorted".into(), ..Default::default() }], None);
+        r.app.on_msg(Msg::Outcome { view: home, res: Ok(sorted), ctx: None, toggled: None });
+        let sections: Vec<usize> = r.app.views.iter().map(|v| v.page.sections.len()).collect();
+        assert_eq!(sections, [1, 0]);
     }
 }
