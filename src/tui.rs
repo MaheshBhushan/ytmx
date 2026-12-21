@@ -288,7 +288,8 @@ fn icon(k: Kind) -> &'static str {
 }
 
 enum PopupKind {
-    Menu { ctx: Option<Item>, loc: Option<(u64, usize, usize)> },
+    /// `queue_at`: the queue entry a queue menu was opened for.
+    Menu { ctx: Option<Item>, loc: Option<(u64, usize, usize)>, queue_at: Option<usize> },
     Pick { ctx: Option<Item>, create: Option<Value> },
     Confirm { endpoint: Value, ctx: Option<Item> },
     Help,
@@ -599,26 +600,26 @@ impl App {
     }
 
     fn open_menu(&mut self) {
-        let (title, items, ctx, loc) = if self.focus == Focus::Side && self.side == Side::Queue {
+        let (title, items, ctx, loc, queue_at) = if self.focus == Focus::Side && self.side == Side::Queue {
             let Some(it) = self.queue.get(self.qcursor).cloned() else { return };
             let mut items: Vec<Action> = it.menu.iter().filter(|a| a.endpoint.get("deletePlaylistEndpoint").is_none() && a.endpoint.get("removeFromQueueEndpoint").is_none()).cloned().collect();
             items.insert(0, Action { label: "Play now".into(), endpoint: json!({"ytmx": "jump"}), toggled: None });
             items.push(Action { label: "Remove from queue".into(), endpoint: json!({"ytmx": "remove"}), toggled: None });
             items.push(Action { label: "Clear queue".into(), endpoint: json!({"ytmx": "clear"}), toggled: None });
-            (it.title.clone(), items, Some(it), None)
+            (it.title.clone(), items, Some(it), None, Some(self.qcursor))
         } else {
             let id = self.view().id;
             let Some((s, i, it)) = self.view().item() else {
                 self.page_menu();
                 return;
             };
-            (it.title.clone(), it.menu.clone(), Some(it.clone()), Some((id, s, i)))
+            (it.title.clone(), it.menu.clone(), Some(it.clone()), Some((id, s, i)), None)
         };
         if items.is_empty() {
             self.say("No actions");
             return;
         }
-        self.popup = Some(Popup { title, items, cursor: 0, kind: PopupKind::Menu { ctx, loc } });
+        self.popup = Some(Popup { title, items, cursor: 0, kind: PopupKind::Menu { ctx, loc, queue_at } });
     }
 
     fn page_menu(&mut self) {
@@ -638,7 +639,7 @@ impl App {
             self.say("This page has no actions");
             return;
         }
-        self.popup = Some(Popup { title, items, cursor: 0, kind: PopupKind::Menu { ctx, loc: None } });
+        self.popup = Some(Popup { title, items, cursor: 0, kind: PopupKind::Menu { ctx, loc: None, queue_at: None } });
     }
 
     fn switch_tab(&mut self, delta: isize) {
@@ -670,13 +671,18 @@ impl App {
         let Some(a) = p.items.get(p.cursor).cloned() else { return };
         match p.kind {
             PopupKind::Help => {}
-            PopupKind::Menu { ctx, loc } => {
+            PopupKind::Menu { ctx, loc, queue_at } => {
                 if let Some(op) = a.endpoint.get("ytmx").and_then(Value::as_str) {
-                    let i = self.qcursor;
-                    match op {
-                        "jump" => self.send(Request::Jump { index: i }),
-                        "remove" => self.send(Request::Remove { index: i }),
-                        "clear" => self.send(Request::Clear),
+                    if op == "clear" {
+                        self.send(Request::Clear);
+                        return;
+                    }
+                    // The queue can change while its menu is open.
+                    let same = |&i: &usize| self.queue.get(i).is_some_and(|t| ctx.as_ref().is_some_and(|c| c.video_id == t.video_id));
+                    match (op, queue_at.filter(same)) {
+                        (_, None) => self.say("The queue changed; open the menu again"),
+                        ("jump", Some(index)) => self.send(Request::Jump { index }),
+                        ("remove", Some(index)) => self.send(Request::Remove { index }),
                         _ => {}
                     }
                     return;
@@ -2122,5 +2128,30 @@ mod app_tests {
             r.app.lyrics = Some(("v".into(), Some(exec::Lyrics { lines, text, ..Default::default() })));
             assert_eq!(r.draw().concat().matches('愛').count(), 100, "timed: {timed}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_queue_menu_acts_on_the_song_it_was_opened_for() {
+        let open = || {
+            let mut r = rig();
+            r.app.queue = ["a", "b", "c", "d", "e"].map(song).to_vec();
+            r.app.focus = Focus::Side;
+            r.app.qcursor = 1;
+            r.draw();
+            r.key(KeyCode::Char('m'));
+            r
+        };
+        // Entries: Play now, Remove from queue, Clear queue.
+        let mut r = open();
+        r.app.on_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: 100, row: 10, modifiers: KeyModifiers::NONE });
+        assert_ne!(r.app.qcursor, 1);
+        r.key(KeyCode::Char('2'));
+        assert!(matches!(r.requests.try_recv(), Ok(Request::Remove { index: 1 })));
+
+        // The queue moved on underneath: b is not at 1 any more.
+        let mut r = open();
+        r.app.on_msg(Msg::Player(Event::Queue { version: 2, items: ["b", "c", "d", "e"].map(song).to_vec() }));
+        r.key(KeyCode::Char('2'));
+        assert!(r.requests.try_recv().is_err());
     }
 }
