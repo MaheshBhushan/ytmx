@@ -31,7 +31,7 @@ enum Internal {
     Resolved { epoch: u64, video_id: String, res: Result<Stream, String> },
     Prefetched { pepoch: u64, video_id: String, res: Result<Stream, String> },
     QueueReady { reply: Option<Reply>, res: Result<Loaded, String>, mode: Mode },
-    Extended { res: Result<Loaded, String> },
+    Extended { radio_id: u64, res: Result<Loaded, String> },
 }
 
 struct Loaded {
@@ -78,6 +78,8 @@ struct Player {
     repeat: Repeat,
     autoplay: bool,
     radio_cont: Option<String>,
+    /// Which queue a radio request belongs to; bumped when the queue is replaced.
+    radio_id: u64,
     extending: bool,
     advance_after_extend: bool,
     epoch: u64,
@@ -428,7 +430,7 @@ impl Player {
             return;
         };
         self.extending = true;
-        let (api, tx) = (self.api.clone(), self.int.clone());
+        let (api, tx, radio_id) = (self.api.clone(), self.int.clone(), self.radio_id);
         tokio::spawn(async move {
             let res = async {
                 let r = api.next(body).await.map_err(|e| format!("{e:#}"))?;
@@ -436,11 +438,22 @@ impl Player {
                 Ok(Loaded { items: w.items, start: 0, cont: w.continuation })
             }
             .await;
-            let _ = tx.send(Internal::Extended { res });
+            let _ = tx.send(Internal::Extended { radio_id, res });
         });
     }
 
-    async fn on_extended(&mut self, res: Result<Loaded, String>) {
+    /// Forget the queue's radio; a request still under way no longer applies.
+    fn drop_radio(&mut self) {
+        self.radio_id += 1;
+        self.radio_cont = None;
+        self.extending = false;
+        self.advance_after_extend = false;
+    }
+
+    async fn on_extended(&mut self, radio_id: u64, res: Result<Loaded, String>) {
+        if radio_id != self.radio_id {
+            return;
+        }
         self.extending = false;
         match res {
             Ok(l) => {
@@ -574,6 +587,7 @@ impl Player {
                 match mode {
                     Mode::Replace => {
                         self.queue = l.items;
+                        self.drop_radio();
                         self.radio_cont = l.cont;
                         self.publish_queue();
                         self.start(l.start);
@@ -748,7 +762,7 @@ impl Player {
             }
             Request::Clear => {
                 clear_queue(&mut self.queue, &mut self.index);
-                self.radio_cont = None;
+                self.drop_radio();
                 self.publish_queue();
                 self.invalidate_next().await;
                 self.ok()
@@ -949,6 +963,7 @@ pub async fn run() -> Result<()> {
         repeat: persist.repeat,
         autoplay: persist.autoplay,
         radio_cont: None,
+        radio_id: 0,
         extending: false,
         advance_after_extend: false,
         epoch: 0,
@@ -986,7 +1001,7 @@ pub async fn run() -> Result<()> {
                 Internal::Resolved { epoch, video_id, res } => p.on_resolved(epoch, video_id, res).await,
                 Internal::Prefetched { pepoch, video_id, res } => p.on_prefetched(pepoch, video_id, res).await,
                 Internal::QueueReady { reply, res, mode } => p.on_queue_ready(reply, res, mode).await,
-                Internal::Extended { res } => p.on_extended(res).await,
+                Internal::Extended { radio_id, res } => p.on_extended(radio_id, res).await,
             },
             _ = tick.tick() => {
                 if p.index.is_some() && !p.paused && !p.loading
@@ -1298,6 +1313,7 @@ mod player_tests {
                 repeat: Repeat::Off,
                 autoplay,
                 radio_cont: None,
+                radio_id: 0,
                 extending: false,
                 advance_after_extend: false,
                 epoch: 0,
@@ -1501,5 +1517,27 @@ mod player_tests {
         // mpv moves on by itself, and the queue is cleared before it says so.
         .example(vec![(Op::Add { n: 2, next: false }, true), (Op::Finish, false), (Op::Clear, true)])
         .check();
+    }
+
+    /// What a radio request answers.
+    fn radio(ids: &[&str]) -> Result<Loaded, String> {
+        Ok(Loaded { items: tracks(ids), start: 0, cont: Some("more".into()) })
+    }
+
+    #[tokio::test]
+    async fn a_radio_answer_for_a_replaced_queue_is_dropped() {
+        let mut r = Rig::new(true).await;
+        r.add(&["a"], false).await;
+        r.settle().await;
+        assert!(r.p.extending);
+        let old = r.p.radio_id;
+        r.p.res.put("b");
+        r.p.on_queue_ready(None, Ok(Loaded { items: tracks(&["b"]), start: 0, cont: None }), Mode::Replace).await;
+        r.settle().await;
+        r.p.on_extended(old, radio(&["from-a"])).await;
+        assert_eq!(r.p.queue.len(), 1);
+        assert!(r.p.extending, "b's own radio request is still open");
+        r.p.on_extended(r.p.radio_id, radio(&["from-b"])).await;
+        assert_eq!(r.p.vid(1).as_deref(), Some("from-b"));
     }
 }
