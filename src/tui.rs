@@ -228,7 +228,21 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             if !line.is_empty() {
                 line.push(' ');
             }
-            line.push_str(word);
+            if cw(word) <= width {
+                line.push_str(word);
+                continue;
+            }
+            // Nowhere to break (Chinese, Japanese, Thai, a long URL): break between characters.
+            let mut room = width;
+            for c in word.chars() {
+                let w = c.width().unwrap_or(0);
+                if w > room {
+                    out.push(std::mem::take(&mut line));
+                    room = width;
+                }
+                line.push(c);
+                room -= w;
+            }
         }
         out.push(line);
     }
@@ -1961,16 +1975,17 @@ mod props {
     }
 
     #[tear_pbt::test]
-    fn wrap_fits_width_and_keeps_words() {
+    fn wrap_fits_width_and_keeps_text() {
         property(gens::tuple((text(), gens::usize_range(0..=16))), |_cx, (s, width)| {
             let rows = wrap(&s, width);
             for r in &rows {
-                prop_assert!(cw(r) <= width.max(10) || !r.contains(' '), "row {r:?} overflows {width}");
+                prop_assert!(cw(r) <= width.max(10), "row {r:?} overflows {width}");
             }
-            let joined = rows.join(" ");
-            let want: Vec<&str> = s.split(' ').filter(|w| !w.is_empty()).collect();
-            let got: Vec<&str> = joined.split(' ').filter(|w| !w.is_empty()).collect();
-            prop_assert_eq!(got, want);
+            // Words that fit on a row stay whole.
+            for word in s.split(' ').filter(|w| cw(w) <= width.max(10)) {
+                prop_assert!(word.is_empty() || rows.iter().any(|r| r.split(' ').any(|w| w == word)), "{word:?} was split: {rows:?}");
+            }
+            prop_assert_eq!(rows.concat().replace(' ', ""), s.replace(' ', ""));
         })
         .check();
     }
@@ -2096,5 +2111,16 @@ mod app_tests {
         r.key(KeyCode::Up);
         r.draw();
         assert_eq!(r.app.lyrics_top, end - 1);
+    }
+
+    #[tokio::test]
+    async fn lyrics_without_spaces_are_shown_whole() {
+        for timed in [false, true] {
+            let mut r = lyrics_rig(1, 0);
+            let text = "愛".repeat(100);
+            let lines = if timed { vec![exec::LyricLine { start_ms: 0, end_ms: 900, text: text.clone() }] } else { Vec::new() };
+            r.app.lyrics = Some(("v".into(), Some(exec::Lyrics { lines, text, ..Default::default() })));
+            assert_eq!(r.draw().concat().matches('愛').count(), 100, "timed: {timed}");
+        }
     }
 }
