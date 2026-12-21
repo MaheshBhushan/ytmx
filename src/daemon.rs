@@ -305,6 +305,7 @@ impl Player {
         self.pepoch += 1;
         self.mpv_next = None;
         self.loading = true;
+        self.advance_after_extend = false;
         self.idle = false;
         self.retries = 0;
         self.error = None;
@@ -325,6 +326,7 @@ impl Player {
         self.pepoch += 1;
         self.mpv_next = None;
         self.mpv_cur = None;
+        self.advance_after_extend = false;
         self.index = None;
         self.loading = false;
         self.idle = false;
@@ -455,14 +457,14 @@ impl Player {
             return;
         }
         self.extending = false;
+        let advance = std::mem::take(&mut self.advance_after_extend);
         match res {
             Ok(l) => {
                 let added = append_fresh(&mut self.queue, l.items);
                 // A spent continuation with nothing new ends that radio; autoplay takes over.
                 self.radio_cont = if added { l.cont } else { None };
                 self.publish_queue();
-                if self.advance_after_extend && added {
-                    self.advance_after_extend = false;
+                if advance && added {
                     if let Some(n) = self.next_index() {
                         self.start(n);
                     }
@@ -470,10 +472,7 @@ impl Player {
                     self.prefetch();
                 }
             }
-            Err(e) => {
-                self.advance_after_extend = false;
-                eprintln!("radio: {e}");
-            }
+            Err(e) => eprintln!("radio: {e}"),
         }
     }
 
@@ -514,6 +513,7 @@ impl Player {
             }
         self.mpv_next = None;
         self.mpv_cur = Some(entry);
+        self.advance_after_extend = false;
         self.epoch += 1;
         self.pepoch += 1;
         self.position = 0.0;
@@ -594,10 +594,11 @@ impl Player {
                         Response { ok: true, message: Some(format!("Playing {first}")), ..Default::default() }
                     }
                     Mode::Insert { next } => {
-                        let silent = self.index.is_none() || self.idle;
+                        // Nothing plays, or a skip past the last track waits for more.
+                        let start_now = self.index.is_none() || self.idle || self.advance_after_extend;
                         let at = insert_tracks(&mut self.queue, self.index, l.items, next);
                         self.publish_queue();
-                        if silent {
+                        if start_now {
                             self.start(at);
                         } else {
                             self.invalidate_next().await;
@@ -1539,5 +1540,33 @@ mod player_tests {
         assert!(r.p.extending, "b's own radio request is still open");
         r.p.on_extended(r.p.radio_id, radio(&["from-b"])).await;
         assert_eq!(r.p.vid(1).as_deref(), Some("from-b"));
+    }
+
+    #[tokio::test]
+    async fn a_next_waiting_for_radio_does_not_skip_a_later_song() {
+        let mut r = Rig::new(true).await;
+        r.add(&["a"], false).await;
+        r.settle().await;
+        r.request(Request::Next).await;
+        // The added song is what next was waiting for.
+        r.add(&["b"], false).await;
+        r.settle().await;
+        assert_eq!(r.heard().as_deref(), Some("b"));
+        r.p.on_extended(r.p.radio_id, radio(&["c"])).await;
+        r.settle().await;
+        assert_eq!((r.heard().as_deref(), r.shown().as_deref()), (Some("b"), Some("b")));
+    }
+
+    #[tokio::test]
+    async fn a_next_answered_by_an_empty_radio_is_spent() {
+        let mut r = Rig::new(true).await;
+        r.add(&["a"], false).await;
+        r.settle().await;
+        r.request(Request::Next).await;
+        r.p.on_extended(r.p.radio_id, radio(&[])).await;
+        r.p.res.put("c");
+        r.p.on_extended(r.p.radio_id, radio(&["c"])).await;
+        r.settle().await;
+        assert_eq!(r.heard().as_deref(), Some("a"));
     }
 }
