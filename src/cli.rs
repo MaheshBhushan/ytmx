@@ -264,11 +264,14 @@ fn parse_target(s: &str) -> Option<Target> {
         if let Some(v) = query_param(s, "v") {
             return Some(Target::Item(video_item(&v)));
         }
+        // Before `list`: a shared link names the playlist it was opened from too.
+        for marker in ["youtu.be/", "/shorts/"] {
+            if let Some(id) = s.split(marker).nth(1).and_then(|r| r.split(['?', '&', '#', '/']).next()).filter(|id| is_video_id(id)) {
+                return Some(Target::Item(video_item(id)));
+            }
+        }
         if let Some(l) = query_param(s, "list") {
             return Some(Target::Item(browse_item(&format!("VL{l}"))));
-        }
-        if let Some(rest) = s.split("youtu.be/").nth(1) {
-            return Some(Target::Item(video_item(&rest.chars().take(11).collect::<String>())));
         }
         for marker in ["/channel/", "/browse/"] {
             if let Some(rest) = s.split(marker).nth(1) {
@@ -1030,6 +1033,19 @@ mod props {
         ] {
             assert_eq!(ids(id), Some((None, Some(page.into()))), "{id}");
         }
+    }
+
+    #[test]
+    fn video_links_name_the_video() {
+        for url in [
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ?list=PLFgquLnL59alCl&si=x",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ?list=PLFgquLnL59alCl",
+            "https://music.youtube.com/watch?list=PLFgquLnL59alCl&v=dQw4w9WgXcQ",
+        ] {
+            assert_eq!(ids(url), Some((Some("dQw4w9WgXcQ".into()), None)), "{url}");
+        }
+        assert_eq!(ids("https://music.youtube.com/playlist?list=PLx"), Some((None, Some("VLPLx".into()))));
     }
 
     #[tear_pbt::test]
