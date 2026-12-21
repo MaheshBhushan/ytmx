@@ -178,7 +178,27 @@ enum Target {
 }
 
 fn is_video_id(s: &str) -> bool {
-    s.len() == 11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    s.len() == 11 && id_chars(s)
+}
+
+fn id_chars(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A bare video id rather than an 11-letter title: ids mix in digits and
+/// capitals where "Mockingbird", "HEARTBREAKS" and "Hello-World" don't.
+fn looks_like_video_id(s: &str) -> bool {
+    let odd_case = |w: &str| w.bytes().skip(1).any(|b| b.is_ascii_uppercase()) && w.bytes().any(|b| b.is_ascii_lowercase());
+    is_video_id(s) && (s.bytes().any(|b| b.is_ascii_digit()) || s.split(['-', '_']).any(odd_case))
+}
+
+/// A bare playlist id rather than a title starting with the same letters ("PLASTIC HEARTS").
+fn looks_like_playlist_id(s: &str) -> bool {
+    s == "LM"
+        || ["PL", "OLAK5uy", "RD", "LR"].iter().any(|p| s.starts_with(p))
+            && id_chars(s)
+            && s.len() > 12
+            && (s.len() >= 18 || s.bytes().any(|b| !b.is_ascii_alphabetic()))
 }
 
 fn video_item(id: &str) -> Item {
@@ -256,13 +276,14 @@ fn parse_target(s: &str) -> Option<Target> {
             }
         }
     }
-    if s.starts_with("UC") && s.len() == 24 || s.starts_with("MPRE") || s.starts_with("VL") || s.starts_with("MPLA") {
+    let page = s.starts_with("UC") && s.len() == 24 || s.starts_with("MPREb_") || s.starts_with("MPLAUC");
+    if page && id_chars(s) || s.strip_prefix("VL").is_some_and(|p| p == "SE" || looks_like_playlist_id(p)) {
         return Some(Target::Item(browse_item(s)));
     }
-    if ["PL", "OLAK5uy", "RD", "LR"].iter().any(|p| s.starts_with(p)) && s.len() > 12 || s == "LM" {
+    if looks_like_playlist_id(s) {
         return Some(Target::Item(browse_item(&format!("VL{s}"))));
     }
-    if is_video_id(s) && s.chars().any(|c| c.is_ascii_digit() || c == '-' || c == '_' || c.is_ascii_uppercase()) {
+    if looks_like_video_id(s) {
         return Some(Target::Item(video_item(s)));
     }
     None
@@ -972,6 +993,43 @@ mod props {
         })
         .example(("youtu.be/", "aaaaé界界".to_string()))
         .check();
+    }
+
+    fn ids(s: &str) -> Option<(Option<String>, Option<String>)> {
+        match parse_target(s) {
+            Some(Target::Item(i)) => Some((i.video_id, i.browse_id)),
+            _ => None,
+        }
+    }
+
+    #[tear_pbt::test]
+    fn song_titles_are_searched_for() {
+        let word = gens::constant_from(["Mockingbird", "HEARTBREAKS", "Hello-World", "PLASTIC", "HEARTS", "PLASTICHEARTS", "VLAD", "RDX", "LRAD", "MPREG", "love"]);
+        property(gens::vec(word, 1..=3), |_cx, words| {
+            let q = words.join(" ");
+            prop_assert_eq!(ids(&q), None, "{q:?} was taken for an id");
+        })
+        .check();
+    }
+
+    #[test]
+    fn ids_are_recognised() {
+        for id in ["dQw4w9WgXcQ", "kXYiU_JCYtU", "aBcDeFgHiJk", "a-b_CdeFghI"] {
+            assert_eq!(ids(id), Some((Some(id.into()), None)));
+        }
+        for (id, page) in [
+            ("PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", "VLPLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"),
+            ("RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs", "VLRDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs"),
+            ("RDAMVMdQw4w9WgXcQ", "VLRDAMVMdQw4w9WgXcQ"),
+            ("OLAK5uy_l1m0thk3g31NmIIz_vMIbWtyv7eZixlH0", "VLOLAK5uy_l1m0thk3g31NmIIz_vMIbWtyv7eZixlH0"),
+            ("LM", "VLLM"),
+            ("VLLM", "VLLM"),
+            ("VLSE", "VLSE"),
+            ("MPREb_4pL8gzRtw1p", "MPREb_4pL8gzRtw1p"),
+            ("UCuAXFkgsw1L7xaCfnd5JJOw", "UCuAXFkgsw1L7xaCfnd5JJOw"),
+        ] {
+            assert_eq!(ids(id), Some((None, Some(page.into()))), "{id}");
+        }
     }
 
     #[tear_pbt::test]
