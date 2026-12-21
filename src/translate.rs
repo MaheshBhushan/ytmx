@@ -54,28 +54,41 @@ fn words(s: &str) -> impl Iterator<Item = String> + '_ {
     s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
 }
 
+/// A lowercase letter without its diacritic.
+fn plain(c: char) -> char {
+    match c {
+        'ā' | 'á' | 'à' | 'â' | 'ä' | 'ã' => 'a',
+        'ē' | 'é' | 'è' | 'ê' | 'ë' => 'e',
+        'ī' | 'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ō' | 'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+        'ū' | 'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ṛ' | 'ṝ' => 'r',
+        'ṭ' => 't',
+        'ḍ' => 'd',
+        'ṇ' | 'ñ' => 'n',
+        'ś' | 'ṣ' => 's',
+        'ḷ' => 'l',
+        'ṃ' | 'ṁ' => 'm',
+        'ḥ' => 'h',
+        c => c,
+    }
+}
+
+/// A word without its "h"s and doubled letters: "ōō" and "oh" are both "o".
+fn vowels(word: &str) -> String {
+    let mut out = String::new();
+    for c in word.chars().map(plain).filter(|&c| c != 'h') {
+        if !out.ends_with(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Consonants of a lowercase word with one spelling per sound, so respellings
 /// compare equal: "thangkaa"/"tanga", "shappu"/"shape", "sādhu"/"sadhu".
 fn skeleton(word: &str) -> String {
-    let chars: Vec<char> = word
-        .chars()
-        .map(|c| match c {
-            'ā' | 'á' | 'à' | 'â' | 'ä' | 'ã' => 'a',
-            'ē' | 'é' | 'è' | 'ê' | 'ë' => 'e',
-            'ī' | 'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ō' | 'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
-            'ū' | 'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ṛ' | 'ṝ' => 'r',
-            'ṭ' => 't',
-            'ḍ' => 'd',
-            'ṇ' | 'ñ' => 'n',
-            'ś' | 'ṣ' => 's',
-            'ḷ' => 'l',
-            'ṃ' | 'ṁ' => 'm',
-            'ḥ' => 'h',
-            c => c,
-        })
-        .collect();
+    let chars: Vec<char> = word.chars().map(plain).collect();
     let mut out = String::new();
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
@@ -106,9 +119,11 @@ fn skeleton(word: &str) -> String {
 /// pronunciation again ("Awa shape up pub pub ba" for "ava shappu up pub pub
 /// paa"). True when 80% of its distinct words sound like words of `said`.
 fn echoes(meaning: &str, said: &str) -> bool {
-    let heard: std::collections::HashSet<String> = words(said).map(|w| skeleton(&w)).collect();
     let meant: std::collections::HashSet<String> = words(meaning).collect();
-    let hits = meant.iter().filter(|w| heard.contains(&skeleton(w))).count();
+    // Without consonants ("I", "you") every skeleton is empty and would match.
+    let sound = if meant.iter().all(|w| skeleton(w).is_empty()) { vowels } else { skeleton };
+    let heard: std::collections::HashSet<String> = words(said).map(|w| sound(&w)).collect();
+    let hits = meant.iter().filter(|w| heard.contains(&sound(w))).count();
     !meant.is_empty() && hits * 5 >= meant.len() * 4
 }
 
@@ -178,6 +193,7 @@ mod tests {
             ("Sadhu Batashi Jodh", "sādhu batāśī jōṛa"),
             ("Darshan", "darshanaa"),
             ("Sajna, Sajna, Sajna", "sajana, sajana, sajana"),
+            ("Oh, oh", "ō ōō"),
         ] {
             assert!(echoes(meaning, said), "{meaning:?} should echo {said:?}");
         }
@@ -187,6 +203,8 @@ mod tests {
     fn translations_are_kept() {
         for (meaning, said) in [
             ("Gold is yours", "thangkamae unnaththaan"),
+            ("I", "yo"),
+            ("You", "ae"),
             ("Flicker, ha-ha-ha, hahaha, ha", "minukki, ha-ha-ha, hahaha, ha"),
             ("Black and White Eye", "plaak and whyit kannu"),
             ("Rajati Rajan I am raw Ravana", "rajaathi raajan naan raw-vaana raavanaa"),
