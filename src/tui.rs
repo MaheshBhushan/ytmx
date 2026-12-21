@@ -331,6 +331,8 @@ struct App {
     lyrics_scroll: Option<usize>,
     /// First lyrics row on screen, from the last draw.
     lyrics_top: usize,
+    /// The furthest `lyrics_top` can go, from the last draw.
+    lyrics_max: usize,
     /// Screen row → timed line index, from the last draw (click to seek).
     lyric_rows: Vec<(u16, usize)>,
     /// Wipe the screen before the next draw. Terminals may lay out Indic
@@ -379,6 +381,7 @@ impl App {
             lyrics: None,
             lyrics_scroll: None,
             lyrics_top: 0,
+            lyrics_max: 0,
             lyric_rows: Vec::new(),
             repaint: false,
             translate: false,
@@ -815,8 +818,8 @@ impl App {
 
     /// Scroll by hand, starting from the rows on screen.
     fn scroll_lyrics(&mut self, rows: isize) {
-        let from = self.lyrics_scroll.unwrap_or(self.lyrics_top);
-        self.lyrics_scroll = Some(from.saturating_add_signed(rows));
+        let from = self.lyrics_scroll.unwrap_or(self.lyrics_top).min(self.lyrics_max);
+        self.lyrics_scroll = Some(from.saturating_add_signed(rows).min(self.lyrics_max));
     }
 
     fn fetch_lyrics(&mut self) {
@@ -1539,7 +1542,7 @@ impl App {
                     let max = lines.len().saturating_sub(h);
                     // Plain lyrics have no timing: follow playback proportionally.
                     let scroll = self.lyrics_scroll.unwrap_or_else(|| if self.state.duration > 0.0 { ((self.position() / self.state.duration) * max as f64) as usize } else { 0 }).min(max);
-                    self.lyrics_top = scroll;
+                    (self.lyrics_top, self.lyrics_max) = (scroll, max);
                     f.render_widget(CharLines(lines.into_iter().skip(scroll).take(h).collect()), inner);
                     return;
                 };
@@ -1568,7 +1571,7 @@ impl App {
                 // Keep the sung line a third of the way down, like the app.
                 let follow = cur.map(|c| first_row[c].saturating_sub(h / 3)).unwrap_or(0);
                 let scroll = self.lyrics_scroll.unwrap_or(follow).min(max);
-                self.lyrics_top = scroll;
+                (self.lyrics_top, self.lyrics_max) = (scroll, max);
                 let mut out: Vec<Vec<(String, Style)>> = Vec::with_capacity(h);
                 for (n, (i, sub, text)) in rows.iter().enumerate().skip(scroll).take(h) {
                     let y = inner.y + (n - scroll) as u16;
@@ -2080,5 +2083,18 @@ mod app_tests {
             r.draw();
             assert_eq!(r.app.lyrics_top as isize, top as isize + step);
         }
+    }
+
+    #[tokio::test]
+    async fn lyrics_stop_scrolling_at_the_end() {
+        let mut r = lyrics_rig(30, 0);
+        for _ in 0..200 {
+            r.key(KeyCode::Down);
+        }
+        r.draw();
+        let end = r.app.lyrics_top;
+        r.key(KeyCode::Up);
+        r.draw();
+        assert_eq!(r.app.lyrics_top, end - 1);
     }
 }
