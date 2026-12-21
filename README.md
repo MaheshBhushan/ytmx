@@ -24,7 +24,7 @@ Builds: Linux x86_64 and ARM64, macOS Apple Silicon and Intel, Windows x64 (ARM6
 
 ytmx also needs two programs, which the installer checks for:
 
-| | mpv (plays audio) | yt-dlp (resolves stream URLs) |
+| | mpv 0.33+ (plays audio) | yt-dlp (resolves stream URLs) |
 |---|---|---|
 | macOS | `brew install mpv` | `brew install yt-dlp` |
 | Debian/Ubuntu | `sudo apt install mpv` | `pipx install yt-dlp` |

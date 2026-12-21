@@ -82,6 +82,8 @@ struct Player {
     advance_after_extend: bool,
     epoch: u64,
     pepoch: u64,
+    /// mpv's playlist entry id for the current track.
+    mpv_cur: Option<i64>,
     /// (video id, mpv playlist entry id) appended to mpv after the current track.
     mpv_next: Option<(String, i64)>,
     failures: u32,
@@ -320,6 +322,7 @@ impl Player {
         self.epoch += 1;
         self.pepoch += 1;
         self.mpv_next = None;
+        self.mpv_cur = None;
         self.index = None;
         self.loading = false;
         self.idle = false;
@@ -332,8 +335,9 @@ impl Player {
         }
         match res {
             Ok(s) => {
-                if let Err(e) = self.mpv.load(&s.url, "replace", s.user_agent.as_deref()).await {
-                    self.error = Some(format!("{e:#}"));
+                match self.mpv.load(&s.url, "replace", s.user_agent.as_deref()).await {
+                    Ok(id) => self.mpv_cur = Some(id),
+                    Err(e) => self.error = Some(format!("{e:#}")),
                 }
                 let _ = self.mpv.set("pause", json!(false)).await;
                 self.loading = false;
@@ -462,11 +466,16 @@ impl Player {
 
     async fn advance(&mut self, manual: bool) {
         if let Some(n) = self.next_index() {
-            if self.mpv_next.as_ref().is_some_and(|(v, _)| self.vid(n).as_deref() == Some(v.as_str())) && !self.loading {
-                // Already buffered in mpv: instant.
-                let _ = self.mpv.cmd(json!(["playlist-next", "force"])).await;
-                return;
-            }
+            if let Some((v, id)) = &self.mpv_next
+                && self.vid(n).as_ref() == Some(v) && !self.loading {
+                    // Already buffered in mpv: instant. It is entry 1 even if mpv has just
+                    // moved to it by itself. Recorded now, so a second skip right behind
+                    // this one goes on from here.
+                    let id = *id;
+                    let _ = self.mpv.cmd(json!(["playlist-play-index", 1])).await;
+                    self.on_started(id).await;
+                    return;
+                }
             self.start(n);
         } else if self.autoplay || self.radio_cont.is_some() {
             self.advance_after_extend = true;
@@ -479,7 +488,7 @@ impl Player {
         }
     }
 
-    /// mpv moved to the appended track on its own (or via playlist-next).
+    /// mpv moved to the appended track on its own (or was told to by `advance`).
     /// Matched by entry id: a song queued twice in a row has the same URL.
     async fn on_started(&mut self, entry: i64) {
         let Some((vid, id)) = self.mpv_next.clone() else { return };
@@ -491,6 +500,7 @@ impl Player {
                 self.index = Some(n);
             }
         self.mpv_next = None;
+        self.mpv_cur = Some(entry);
         self.epoch += 1;
         self.pepoch += 1;
         self.position = 0.0;
@@ -519,8 +529,11 @@ impl Player {
                     self.on_started(id).await;
                 }
             }
-            Some("end-file") => match ev["reason"].as_str() {
+            // Only the current entry's end counts: an event may be about one already left.
+            Some("end-file") if ev["playlist_entry_id"].as_i64() == self.mpv_cur => match ev["reason"].as_str() {
                 Some("eof") if self.mpv_next.is_none() && !self.loading => {
+                    // mpv may already be on an entry the queue has dropped since.
+                    let _ = self.mpv.cmd(json!(["stop"])).await;
                     self.idle = true;
                     self.advance(false).await;
                 }
@@ -940,6 +953,7 @@ pub async fn run() -> Result<()> {
         advance_after_extend: false,
         epoch: 0,
         pepoch: 0,
+        mpv_cur: None,
         mpv_next: None,
         failures: 0,
         retries: 0,
@@ -1212,11 +1226,6 @@ mod player_tests {
                 return json!({ "playlist_entry_id": self.last_id });
             }
             match c[0].as_str() {
-                Some("playlist-next") => {
-                    let next = self.cur.map_or(0, |i| i + 1);
-                    self.end("stop");
-                    self.play(next);
-                }
                 Some("playlist-play-index") => {
                     self.end("stop");
                     self.play(c[1].as_u64().expect("index") as usize);
@@ -1293,6 +1302,7 @@ mod player_tests {
                 advance_after_extend: false,
                 epoch: 0,
                 pepoch: 0,
+                mpv_cur: None,
                 mpv_next: None,
                 failures: 0,
                 retries: 0,
@@ -1398,5 +1408,98 @@ mod player_tests {
             r.settle().await;
             assert_eq!((r.heard().as_deref(), r.shown().as_deref()), (Some("b"), Some("b")));
         }
+    }
+
+    #[tokio::test]
+    async fn two_nexts_at_once_skip_two_songs() {
+        let mut r = Rig::new(false).await;
+        r.add(&["a", "b", "c"], false).await;
+        r.settle().await;
+        r.request(Request::Next).await;
+        r.request(Request::Next).await;
+        r.settle().await;
+        assert_eq!((r.heard().as_deref(), r.shown().as_deref()), (Some("c"), Some("c")));
+    }
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        Add { n: usize, next: bool },
+        Remove(usize),
+        Move(usize, usize),
+        Jump(usize),
+        Clear,
+        Shuffle,
+        Stop,
+        Next,
+        Prev,
+        /// The song ends by itself.
+        Finish,
+        Repeat(Repeat),
+    }
+
+    fn op() -> tear_pbt::prelude::Gen<Op> {
+        use tear_pbt::prelude::*;
+        let i = || gens::usize_range(0..=3);
+        gens::frequency([
+            (4, gens::tuple((gens::usize_range(1..=3), gens::bool())).map(|(n, next)| Op::Add { n, next })),
+            (3, i().map(Op::Remove)),
+            (2, gens::tuple((i(), i())).map(|(a, b)| Op::Move(a, b))),
+            (2, i().map(Op::Jump)),
+            (1, gens::constant(Op::Clear)),
+            (1, gens::constant(Op::Shuffle)),
+            (1, gens::constant(Op::Stop)),
+            (3, gens::constant(Op::Next)),
+            (1, gens::constant(Op::Prev)),
+            (3, gens::constant(Op::Finish)),
+            (1, gens::constant_from([Repeat::Off, Repeat::All, Repeat::One]).map(Op::Repeat)),
+        ])
+    }
+
+    /// Whatever overlaps, once things are quiet mpv plays the track ytmx shows.
+    #[tear_pbt::test(runs = 300)]
+    fn mpv_plays_the_track_shown() {
+        use tear_pbt::prelude::*;
+        // The flag: wait for everything to settle before the next request.
+        property(gens::vec(gens::tuple((op(), gens::bool())), 1..=12), |_cx, ops| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+            rt.block_on(async {
+                let mut r = Rig::new(false).await;
+                let mut fresh = 0;
+                for (op, settle) in &ops {
+                    match *op {
+                        Op::Add { n, next } => {
+                            let ids: Vec<String> = (fresh..fresh + n).map(|k| format!("t{k}")).collect();
+                            fresh += n;
+                            r.add(&ids.iter().map(String::as_str).collect::<Vec<_>>(), next).await;
+                        }
+                        Op::Remove(index) => r.request(Request::Remove { index }).await,
+                        Op::Move(from, to) => r.request(Request::Move { from, to }).await,
+                        Op::Jump(index) => r.request(Request::Jump { index }).await,
+                        Op::Clear => r.request(Request::Clear).await,
+                        Op::Shuffle => r.request(Request::Shuffle).await,
+                        Op::Stop => r.request(Request::Stop).await,
+                        Op::Next => r.request(Request::Next).await,
+                        Op::Prev => r.request(Request::Prev).await,
+                        Op::Finish => r.mpv.lock().unwrap().finish(),
+                        Op::Repeat(mode) => {
+                            // Not through a request: that would save the user's settings.
+                            r.p.repeat = mode;
+                            r.p.invalidate_next().await;
+                        }
+                    }
+                    if *settle {
+                        r.settle().await;
+                        prop_assert!(!r.p.loading, "after {op:?}: still loading");
+                        match r.heard() {
+                            Some(heard) => prop_assert_eq!(Some(heard), r.shown(), "after {op:?}: mpv plays the left, ytmx shows the right"),
+                            None => prop_assert!(r.p.index.is_none() || r.p.idle, "after {op:?}: silent on {:?}", r.shown()),
+                        }
+                    }
+                }
+            });
+        })
+        // mpv moves on by itself, and the queue is cleared before it says so.
+        .example(vec![(Op::Add { n: 2, next: false }, true), (Op::Finish, false), (Op::Clear, true)])
+        .check();
     }
 }
