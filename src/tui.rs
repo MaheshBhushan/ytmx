@@ -329,6 +329,8 @@ struct App {
     lyrics: Option<(String, Option<exec::Lyrics>)>,
     /// Manual scroll offset; None follows playback.
     lyrics_scroll: Option<usize>,
+    /// First lyrics row on screen, from the last draw.
+    lyrics_top: usize,
     /// Screen row → timed line index, from the last draw (click to seek).
     lyric_rows: Vec<(u16, usize)>,
     /// Wipe the screen before the next draw. Terminals may lay out Indic
@@ -376,6 +378,7 @@ impl App {
             qscroll: 0,
             lyrics: None,
             lyrics_scroll: None,
+            lyrics_top: 0,
             lyric_rows: Vec::new(),
             repaint: false,
             translate: false,
@@ -810,6 +813,12 @@ impl App {
         }
     }
 
+    /// Scroll by hand, starting from the rows on screen.
+    fn scroll_lyrics(&mut self, rows: isize) {
+        let from = self.lyrics_scroll.unwrap_or(self.lyrics_top);
+        self.lyrics_scroll = Some(from.saturating_add_signed(rows));
+    }
+
     fn fetch_lyrics(&mut self) {
         if self.side != Side::Lyrics {
             return;
@@ -1020,10 +1029,9 @@ impl App {
 
     fn on_side_key(&mut self, k: KeyEvent) {
         if self.side == Side::Lyrics {
-            let cur = self.lyrics_scroll.unwrap_or(0);
             match k.code {
-                KeyCode::Down | KeyCode::Char('j') => self.lyrics_scroll = Some(cur + 1),
-                KeyCode::Up | KeyCode::Char('k') => self.lyrics_scroll = Some(cur.saturating_sub(1)),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll_lyrics(1),
+                KeyCode::Up | KeyCode::Char('k') => self.scroll_lyrics(-1),
                 KeyCode::Char('f') => self.lyrics_scroll = None,
                 _ => {}
             }
@@ -1144,7 +1152,7 @@ impl App {
                     if self.side == Side::Queue {
                         self.qcursor = (self.qcursor as isize + d).clamp(0, self.queue.len().saturating_sub(1) as isize) as usize;
                     } else {
-                        self.lyrics_scroll = Some((self.lyrics_scroll.unwrap_or(0) as isize + d).max(0) as usize);
+                        self.scroll_lyrics(d);
                     }
                 } else if inside(self.main_area) && self.popup.is_none() {
                     self.view().move_by(d);
@@ -1531,6 +1539,7 @@ impl App {
                     let max = lines.len().saturating_sub(h);
                     // Plain lyrics have no timing: follow playback proportionally.
                     let scroll = self.lyrics_scroll.unwrap_or_else(|| if self.state.duration > 0.0 { ((self.position() / self.state.duration) * max as f64) as usize } else { 0 }).min(max);
+                    self.lyrics_top = scroll;
                     f.render_widget(CharLines(lines.into_iter().skip(scroll).take(h).collect()), inner);
                     return;
                 };
@@ -1559,6 +1568,7 @@ impl App {
                 // Keep the sung line a third of the way down, like the app.
                 let follow = cur.map(|c| first_row[c].saturating_sub(h / 3)).unwrap_or(0);
                 let scroll = self.lyrics_scroll.unwrap_or(follow).min(max);
+                self.lyrics_top = scroll;
                 let mut out: Vec<Vec<(String, Style)>> = Vec::with_capacity(h);
                 for (n, (i, sub, text)) in rows.iter().enumerate().skip(scroll).take(h) {
                     let y = inner.y + (n - scroll) as u16;
@@ -2046,5 +2056,29 @@ mod app_tests {
         assert_eq!(state(5, "skipping"), None);
         // The daemon restarted: its counter starts over.
         assert_eq!(state(1, "new").as_deref(), Some("new"));
+    }
+
+    /// `n` synced lines a second apart, paused at line `at`.
+    fn lyrics_rig(n: usize, at: usize) -> Rig {
+        let mut r = rig();
+        r.app.side = Side::Lyrics;
+        r.app.focus = Focus::Side;
+        r.app.state = State { current: Some(song("v")), index: Some(0), paused: true, position: at as f64, duration: n as f64, ..Default::default() };
+        let lines = (0..n as u64).map(|i| exec::LyricLine { start_ms: i * 1000, end_ms: i * 1000 + 900, text: format!("line {i}") }).collect();
+        r.app.lyrics = Some(("v".into(), Some(exec::Lyrics { lines, ..Default::default() })));
+        r.draw();
+        r
+    }
+
+    #[tokio::test]
+    async fn scrolling_lyrics_starts_from_the_line_shown() {
+        for (code, step) in [(KeyCode::Down, 1), (KeyCode::Up, -1)] {
+            let mut r = lyrics_rig(60, 40);
+            let top = r.app.lyrics_top;
+            assert!(top > 40, "following scrolled to {top}");
+            r.key(code);
+            r.draw();
+            assert_eq!(r.app.lyrics_top as isize, top as isize + step);
+        }
     }
 }
