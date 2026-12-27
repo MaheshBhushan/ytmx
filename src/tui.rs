@@ -431,6 +431,18 @@ impl App {
         let _ = self.player.send(r);
     }
 
+    /// What the following lyrics pane shows as a function of playback time: the
+    /// sung line (synced) or the proportional scroll offset (plain). Redraw the
+    /// pane only when it changes.
+    fn lyrics_follow_key(&self) -> usize {
+        let pos = self.position();
+        match self.lyrics.as_ref().and_then(|(_, l)| l.as_ref()) {
+            Some(l) if !l.lines.is_empty() => l.current((pos * 1000.0) as u64).map_or(0, |c| c + 1),
+            _ if self.state.duration > 0.0 => ((pos / self.state.duration) * self.lyrics_max as f64) as usize,
+            _ => 0,
+        }
+    }
+
     fn position(&self) -> f64 {
         let mut p = self.state.position;
         if self.state.current.is_some() && !self.state.paused && !self.state.loading {
@@ -1906,6 +1918,7 @@ pub async fn run() -> Result<()> {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
     let mut last_second = -1i64;
+    let mut last_lyric_key = 0usize;
     let res: Result<()> = loop {
         if dirty {
             if app.repaint {
@@ -1917,6 +1930,7 @@ pub async fn run() -> Result<()> {
                     break Err(e.into());
                 }
             }
+            last_lyric_key = app.lyrics_follow_key();
             if let Err(e) = term.draw(|f| app.draw(f)) {
                 break Err(e.into());
             }
@@ -1942,7 +1956,7 @@ pub async fn run() -> Result<()> {
                 let sec = app.position() as i64;
                 if sec != last_second { last_second = sec; dirty = true; }
                 if app.toast.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4) && at.elapsed() < Duration::from_millis(4100)) { dirty = true; }
-                if app.side == Side::Lyrics && app.lyrics_scroll.is_none() { dirty = true; }
+                if app.side == Side::Lyrics && app.lyrics_scroll.is_none() && app.lyrics_follow_key() != last_lyric_key { dirty = true; }
             }
         }
         if app.quit {
@@ -2105,6 +2119,16 @@ mod app_tests {
             r.draw();
             assert_eq!(r.app.lyrics_top as isize, top as isize + step);
         }
+    }
+
+    #[tokio::test]
+    async fn lyrics_follow_key_changes_only_with_the_sung_line() {
+        let mut r = lyrics_rig(60, 10);
+        let at_line_10 = r.app.lyrics_follow_key();
+        r.app.state.position = 10.5;
+        assert_eq!(r.app.lyrics_follow_key(), at_line_10);
+        r.app.state.position = 11.0;
+        assert_ne!(r.app.lyrics_follow_key(), at_line_10);
     }
 
     #[tokio::test]
